@@ -105,6 +105,11 @@ Remaining is replay + plumbing (M2 onward).
 
 ## Caveats
 
+- **Concurrent sessions: OK (tested 2026-12-05).** The camera serves at least
+  **2 simultaneous live sessions** — the rooted phone and a second phone both
+  showed live video at the same time. So a Path-A bridge holding a session does
+  **not** block the owner's everyday phone (same account, or via the app's
+  "share device"). Only "at least 2" was verified; the exact cap is unknown.
 - **Key rotates per session.** M3/M4 need the key on every reconnect. Before
   M5 that means keeping the rooted phone in the loop as a key oracle — works,
   but not "headless".
