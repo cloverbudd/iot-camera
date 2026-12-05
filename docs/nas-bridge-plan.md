@@ -26,9 +26,9 @@ record.
 | 1. Discovery | Learn the camera's current session port | ✅ **done** — `scripts/cloud_query.py` (cloud relay, no phone). LAN broadcast search is an alternative. |
 | 2. Session handshake | PPPP `0x11` punch + token so the camera opens a session | ✅ **SOLVED 2026-12-05** by live capture. The handshake is **camera-initiated**: the client announces (broadcast `0x02`/`0x22` + relay `0x28`/`0x2c`), the camera sends the `0x11` punch with its token, the client echoes it, then `0b`/`0c` ack. Full annotated sequence in `docs/protocol.md` → "Session establishment". Not yet replayed from a PC (that's M2). |
 | 3. Control channel | Send encrypted `check_user` (auth) then `stream` (start video) | ⚙️ cipher **solved & validated** (`e_init`/`e_c_e_b`, this PR). Needs the per-session key: today captured live via frida (`frida_capture.js`); offline derivation not yet done. |
-| 4. Media receive | Read DRW frames, reassemble MJPEG (32-byte header, payloads >~1024 B split across packets) | 🟡 format **documented** (`docs/protocol.md` video frame format); receiver not yet written. |
-| 5. Output | Write to NAS | 🟡 straightforward engineering once 2–4 work (see below). |
-| 6. Supervision | 24/7 reconnect, segment rotation, port re-query | 🟡 standard glue. |
+| 4. Media receive | Read DRW frames, reassemble MJPEG (strip 13-byte header, carve `ffd8..ffd9`) | ✅ **done** — `scripts/frida_bridge.js` taps inbound video, `bridge_record.py` reassembles. ~98% valid 640×480 JPEGs in a live run (229/234). |
+| 5. Output | Write to NAS | ✅ **done & validated 2026-12-05** — segments written to the Pi SMB share (`\\192.168.4.96\harddisk\hk365cam`), MJPEG-copy muxing. |
+| 6. Supervision | 24/7 reconnect, stall re-drive, segment rotation, rolling retention | ✅ **done** — `--forever` supervisor: respawn, state-aware re-drive, `--retention-days` pruning. (Per-session port re-query not needed — the phone app handles reconnection.) |
 
 Known media params (from UART `get_parms`/`get_attribute`): **MJPEG**, **640×480**
 (`res:"640*480"`, `vcodec`), modest bitrate — storage/bandwidth are not a
@@ -95,24 +95,42 @@ Remaining is replay + plumbing (M2 onward).
    M5) and is the working path to NAS recording today. Packet-framing analysis
    tool: `scripts/frida_vidprobe.js`; framing + de-framer documented in
    `docs/protocol.md`.
-3. **M3 — Minimal recorder. ✅ CORE DONE 2026-12-05 (phone-tethered).**
-   `scripts/bridge_record.py` reassembles MJPEG and writes JPEGs or an MP4 via
-   ffmpeg (`--mp4`). Proven end-to-end.
+3. **M3 — Minimal recorder + 24/7 supervisor. ✅ DONE & NAS-VALIDATED 2026-12-05.**
+   `scripts/bridge_record.py` reassembles MJPEG and writes JPEG files, a single
+   MP4 (`--mp4`), or timestamped segments (`--segment-time N`). The `--forever`
+   supervisor respawns the app on crash/detach, re-drives live view on stall,
+   keeps the phone screen on, and prunes old footage (`--retention-days N`).
+   **Validated end-to-end to the Pi NAS** (`\\192.168.4.96\harddisk\hk365cam`):
+   a fresh cold-start reached live view and wrote real 640×480 segments to the
+   SMB share.
 
-   **24/7 supervisor added 2026-12-05 (`--forever`).** Respawns the app on
-   crash/detach, writes timestamped MP4 segments to a NAS mount
-   (`--segment-time N --out-dir Z:/cam` or a UNC path), keeps the screen on,
-   and re-drives live view on stall. The auto-drive is **state-aware**: it
-   reads the focused activity (`dumpsys window | mCurrentFocus`) and, rather
-   than firing fixed taps, brings the app forward if it fell to the home
-   screen, taps "Enter App" only on `PermissionCheckActivity`, then taps play.
-   (An earlier blind-tap version mis-navigated the app out to the launcher and
-   captured no video — hence the state machine.) **Live re-test of the
-   state-aware `--forever` run against the camera is still pending**; the
-   quick-test (fixed-frame) path and the de-framer are proven.
+   Key engineering lessons from bring-up (all fixed):
+   - **Auto-drive must be state-aware.** Fixed-schedule taps mis-fired on a
+     fresh frida spawn (tapping before the screen was up) and navigated the app
+     out to the launcher → no video. `drive_live_view()` is now a polling state
+     machine over the focused activity (`dumpsys mCurrentFocus`):
+     `PermissionCheckActivity` → tap *Enter App*; `NUIMainActivity` (device
+     list) → tap *play*; `CameraLiveActivity` → done; home/other →
+     re-foreground. It confirms `CameraLiveActivity` before returning.
+   - **Record by COPYING the MJPEG, not re-encoding.** Re-encoding to H.264
+     makes ffmpeg decode every JPEG, and frames with minor packet-loss
+     corruption make the mjpeg decoder error out, so too few frames decode to
+     finalize a segment (zero output). `-c:v copy` passes frames through; every
+     JPEG is a keyframe, so segment cuts are clean. `--h264` still offered for
+     smaller files (≈5–8×) at the cost of loss-robustness.
+   - **Rapid reconnects hit the camera's session cap.** Spawn/kill cycles leave
+     stale sessions the camera holds for a ~1–2 min timeout, starving new ones
+     (trickle of frames). In steady-state 24/7 this is a non-issue (one session
+     stays up); only fast test cadence triggers it. A cold start after idle
+     gets full video immediately.
+   - **UNC path gotcha:** run the recorder from **PowerShell**, not Git Bash —
+     Git Bash eats one backslash of `\\host\share`, silently redirecting output
+     to a local drive-relative dir. The recorder now logs the *resolved* abspath
+     so this is obvious.
 
-   Remaining for a real deployment: confirm the NAS mount path with the user
-   and validate a long segmenting run.
+   **Sizing:** ~3.2 MB per 20s MJPEG segment → ~160 KB/s → **~13.5 GB/day**
+   (3 days ≈ 40 GB, 7 days ≈ 95 GB). Use `--retention-days` for a rolling
+   window, or `--h264` (~2 GB/day) if disk is tight.
 4. **M4 — RTSP republish + supervision.** `mediamtx` local RTSP for NVR
    integration; auto-reconnect, segment rotation, per-session port re-query →
    true 24/7.
@@ -129,6 +147,10 @@ Remaining is replay + plumbing (M2 onward).
   showed live video at the same time. So a Path-A bridge holding a session does
   **not** block the owner's everyday phone (same account, or via the app's
   "share device"). Only "at least 2" was verified; the exact cap is unknown.
+- **Stale-session cooldown.** Killing and immediately respawning the app leaves
+  the camera holding the old session for a ~1–2 min timeout; new sessions in
+  that window get only a trickle of video. Fine for 24/7 (one long-lived
+  session), but tight test loops need a cooldown between runs.
 - **Key rotates per session.** M3/M4 need the key on every reconnect. Before
   M5 that means keeping the rooted phone in the loop as a key oracle — works,
   but not "headless".

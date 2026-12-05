@@ -11,17 +11,23 @@ Two modes:
   * Quick test (default): collect a fixed number of frames, then stop.
       python scripts/bridge_record.py --frames 20 --out-dir out_frames
   * 24/7 recorder: run forever, auto-drive the app into live view, write
-      timestamped MP4 segments to a NAS mount, and recover from stalls/crashes.
-      python scripts/bridge_record.py --forever --segment-time 600 \
-          --out-dir "Z:/cam" --adb "C:/path/to/adb.exe"
+      timestamped MP4 segments to a NAS mount, prune old footage, and recover
+      from stalls/crashes.
+      python scripts/bridge_record.py --forever --segment-time 300 \
+          --retention-days 7 --out-dir "\\\\192.168.4.96\\harddisk\\hk365cam"
   (--out-dir may be a mapped drive letter or a UNC path like \\\\nas\\cam.)
+  NOTE: run from PowerShell, not Git Bash — Git Bash collapses one backslash of
+  a \\\\host\\share UNC path, silently writing to a local dir instead. The
+  recorder logs the RESOLVED output path at startup so you can confirm.
+  Sizing: ~13.5 GB/day of MJPEG (3d ~= 40 GB, 7d ~= 95 GB); --h264 is ~5-8x
+  smaller but less tolerant of packet loss.
 
 De-framer (from scripts/frida_vidprobe.js analysis): strip the 13-byte DRW
 header from every channel-1 packet, concatenate, and carve ffd8..ffd9 (JPEG
 SOI..EOI). All DRW headers / 55aa15a8 metadata / stray bytes fall BETWEEN
 frames and are ignored — no exact header parsing needed. See docs/protocol.md.
 """
-import argparse, os, subprocess, sys, threading, time
+import argparse, glob, os, subprocess, sys, threading, time
 
 try:
     import frida
@@ -33,10 +39,34 @@ HEADER = 13
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
 
+
+def prune_old_segments(out_dir, days):
+    """Delete cam_*.mp4 segments older than `days` (rolling retention).
+    Sized for a NAS disk: ~13.5 GB/day of MJPEG, so e.g. 7 days ~= 95 GB.
+    No-op when days <= 0 (keep everything)."""
+    if not days or days <= 0:
+        return
+    cutoff = time.time() - days * 86400
+    removed = 0
+    for f in glob.glob(os.path.join(out_dir, "cam_*.mp4")):
+        try:
+            if os.path.getmtime(f) < cutoff:
+                os.remove(f); removed += 1
+        except OSError:
+            pass
+    if removed:
+        print(f"[*] retention: removed {removed} segment(s) older than {days}d.")
+
 # Pixel 3a (1080x2220) UI coordinates for auto-driving into live view.
 # Override with --enter-xy / --play-xy if your device differs.
-ENTER_APP_XY = (540, 1924)   # "Enter App" button on the permission screen
-PLAY_XY = (540, 855)         # play ▶ on the device-list camera thumbnail
+ENTER_APP_XY = (540, 1945)   # "Enter App" button on the permission screen
+PLAY_XY = (540, 858)         # play ▶ on the device-list camera thumbnail
+
+# The app's screens, identified by focused-activity name (dumpsys mCurrentFocus).
+# The auto-drive is a state machine over these — see drive_live_view().
+PERM_ACT = "PermissionCheckActivity"   # permission gate (fresh launch)
+LIST_ACT = "NUIMainActivity"           # device list (tap play here)
+LIVE_ACT = "CameraLiveActivity"        # live view (video flowing) — the goal
 
 
 class Reassembler:
@@ -70,22 +100,39 @@ class Recorder:
         self.args = args
         self.ff = None
         self.n_frames = 0
+        self.closed = False
+        # Source is already MJPEG. By default we COPY it into the container
+        # (-c:v copy) rather than re-encode to H.264: re-encoding makes ffmpeg
+        # DECODE every JPEG, and frames with minor packet-loss corruption make
+        # the mjpeg decoder error out ("Invalid data"), so too few frames
+        # decode to ever finalize a segment — zero output. Copy passes frames
+        # through untouched; every JPEG is a keyframe, so segment cuts are
+        # clean at any frame. 640x480 modest-bitrate MJPEG, so size is fine.
+        # --h264 re-encodes instead (smaller files, but less robust to loss).
+        if args.h264:
+            venc = ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        else:
+            venc = ["-c:v", "copy"]
+        in_args = ["-f", "image2pipe", "-framerate", str(args.fps),
+                   "-c:v", "mjpeg", "-i", "-"]
         if args.segment_time:
             os.makedirs(args.out_dir, exist_ok=True)
             pattern = os.path.join(args.out_dir, "cam_%Y%m%d_%H%M%S.mp4")
             self.ff = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-y", "-f", "image2pipe",
-                 "-framerate", str(args.fps), "-i", "-",
-                 "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc,
                  "-f", "segment", "-segment_time", str(args.segment_time),
                  "-reset_timestamps", "1", "-strftime", "1", pattern],
                 stdin=subprocess.PIPE)
-            print(f"[*] recording {args.segment_time}s MP4 segments -> {args.out_dir}")
+            # Show the RESOLVED absolute dir — a half-escaped UNC path (e.g.
+            # a single-backslash "\host\share" from a shell that ate the other
+            # backslash) silently resolves to a local drive-relative dir, not
+            # the NAS. Printing abspath makes that obvious immediately.
+            print(f"[*] recording {args.segment_time}s MP4 segments "
+                  f"({'h264' if args.h264 else 'mjpeg copy'}) -> "
+                  f"{os.path.abspath(args.out_dir)}")
         elif args.mp4:
             self.ff = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-y", "-f", "image2pipe",
-                 "-framerate", str(args.fps), "-i", "-",
-                 "-c:v", "libx264", "-pix_fmt", "yuv420p", args.mp4],
+                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, args.mp4],
                 stdin=subprocess.PIPE)
             print(f"[*] recording single MP4 -> {args.mp4}")
         else:
@@ -93,11 +140,13 @@ class Recorder:
             print(f"[*] writing JPEG frames -> {args.out_dir}/")
 
     def write(self, jpeg: bytes):
+        if self.closed:
+            return
         self.n_frames += 1
         if self.ff:
             try:
                 self.ff.stdin.write(jpeg)
-            except (BrokenPipeError, OSError):
+            except (BrokenPipeError, OSError, ValueError):
                 pass
         else:
             p = os.path.join(self.args.out_dir, f"frame_{self.n_frames:05d}.jpg")
@@ -105,6 +154,7 @@ class Recorder:
                 f.write(jpeg)
 
     def close(self):
+        self.closed = True
         if self.ff:
             try:
                 self.ff.stdin.close(); self.ff.wait(timeout=20)
@@ -139,28 +189,44 @@ class Bridge:
             pass
         return ""
 
-    def drive_live_view(self):
-        """Get the app into live view, whatever screen it's on right now.
+    def drive_live_view(self, timeout=30.0):
+        """Advance the app to live view from whatever screen it's on, and
+        return True once CameraLiveActivity is focused.
 
-        State-aware (blind fixed taps proved unreliable — repeated mis-taps
-        navigated the app out to the launcher/home screen, so no video).
-        Reads the focused activity via dumpsys and acts on it:
-          * app not in front (home screen / app drawer) -> bring it forward;
-          * on PermissionCheckActivity (fresh spawn) -> tap "Enter App";
-          * then tap play on the device list (harmless overlay-toggle if we're
-            already in live view)."""
-        foc = self._focus()
-        if PKG not in foc:
-            # app backgrounded to home/drawer — bring the existing task forward
-            # (LAUNCHER intent fronts the running task; doesn't restart it)
-            self._adb("monkey", "-p", PKG, "-c",
-                      "android.intent.category.LAUNCHER", "1")
-            time.sleep(2)
+        A polling state machine, NOT fixed-schedule taps: on a fresh frida
+        spawn the screens appear on their own timeline, so blind taps on a
+        timer mis-fired (tapping before the screen was up, which navigated the
+        app out to the launcher — then no video). Each pass reads the focused
+        activity and takes the one correct action, waiting for the result:
+          * live view        -> done;
+          * app not in front  -> re-foreground (LAUNCHER fronts the task);
+          * permission gate   -> tap "Enter App";
+          * device list       -> tap play;
+          * unknown (splash/dialog) -> wait.
+        A short cooldown after each tap lets the next screen settle before the
+        next decision."""
+        deadline = time.time() + timeout
+        last_tap = 0.0
+        while time.time() < deadline:
             foc = self._focus()
-        if "PermissionCheckActivity" in foc:
-            self._tap(self.args.enter_xy)   # "Enter App" (permission screen)
-            time.sleep(3)
-        self._tap(self.args.play_xy)        # play on device list / overlay toggle
+            if LIVE_ACT in foc:
+                return True
+            if time.time() - last_tap < 2.5:
+                time.sleep(0.5)           # let the screen settle after a tap
+                continue
+            if PKG not in foc:
+                self._adb("monkey", "-p", PKG, "-c",
+                          "android.intent.category.LAUNCHER", "1")
+                last_tap = time.time()
+            elif PERM_ACT in foc:
+                self._tap(self.args.enter_xy)   # "Enter App"
+                last_tap = time.time()
+            elif LIST_ACT in foc:
+                self._tap(self.args.play_xy)    # play on the device list
+                last_tap = time.time()
+            # else: unknown in-app screen (splash/dialog) — just wait
+            time.sleep(0.8)
+        return LIVE_ACT in self._focus()
 
     def on_message(self, message, data):
         if message.get("type") == "send" and data and message["payload"].get("t") == "v":
@@ -172,7 +238,8 @@ class Bridge:
             print("[script error]", message.get("stack") or message.get("description"))
 
     def run_session(self, device, deadline):
-        """One frida session lifecycle. Returns when it should be torn down."""
+        """One frida session lifecycle. Always detaches before returning so no
+        video packets arrive after the recorder's ffmpeg pipe is closed."""
         print(f"[*] spawning {PKG} ...")
         pid = device.spawn([PKG])
         session = device.attach(pid)
@@ -185,43 +252,54 @@ class Bridge:
         script.set_log_handler(lambda level, text: print(text))
         script.load()
         device.resume(pid)
-
-        # drive into live view, with a couple of retries
-        self.last_frame = time.time()
-        for attempt in range(3):
-            self.drive_live_view()
-            t = time.time()
-            while time.time() - t < 8:
+        try:
+            # drive into live view (polling state machine, confirms the
+            # CameraLiveActivity), then confirm actual frames start flowing
+            self.last_frame = time.time()
+            for attempt in range(3):
+                reached = self.drive_live_view()
+                print(f"[*] live view {'reached' if reached else 'NOT reached'} (attempt {attempt + 1}).")
+                t = time.time()
+                while time.time() - t < 8:
+                    if self.last_frame > t:
+                        break
+                    time.sleep(0.3)
                 if self.last_frame > t:
+                    print("[*] live video flowing.")
                     break
-                time.sleep(0.3)
-            if self.last_frame > t:
-                print("[*] live video flowing.")
-                break
-            print(f"[!] no video yet (attempt {attempt + 1}/3), re-driving...")
+                print(f"[!] no frames yet (attempt {attempt + 1}/3), re-driving...")
 
-        # monitor loop
-        last_redrive = 0.0
-        while not dead.is_set():
-            if deadline and time.time() > deadline:
-                return "deadline"
-            if self.args.frames and self.rec.n_frames >= self.args.frames:
-                return "frames"
-            idle = time.time() - self.last_frame
-            if idle > self.args.stall_timeout:
-                if idle > self.args.stall_timeout * 3:
-                    print(f"[!] stalled {idle:.0f}s — respawning app.")
-                    try: self._adb("am", "force-stop", PKG)
-                    except Exception: pass
-                    try: session.detach()
-                    except Exception: pass
-                    return "stall"
-                if time.time() - last_redrive > self.args.stall_timeout:
-                    print(f"[!] no video for {idle:.0f}s — re-driving live view.")
-                    self.drive_live_view(); last_redrive = time.time()
-            time.sleep(0.5)
-        print("[!] frida session detached (app died?).")
-        return "detached"
+            # monitor loop
+            last_redrive = 0.0
+            last_prune = time.time()
+            while not dead.is_set():
+                if deadline and time.time() > deadline:
+                    return "deadline"
+                if self.args.frames and self.rec.n_frames >= self.args.frames:
+                    return "frames"
+                # rolling retention: prune old segments ~hourly
+                if self.args.retention_days and time.time() - last_prune > 3600:
+                    prune_old_segments(self.args.out_dir, self.args.retention_days)
+                    last_prune = time.time()
+                idle = time.time() - self.last_frame
+                if idle > self.args.stall_timeout:
+                    if idle > self.args.stall_timeout * 3:
+                        print(f"[!] stalled {idle:.0f}s — respawning app.")
+                        try: self._adb("am", "force-stop", PKG)
+                        except Exception: pass
+                        return "stall"
+                    if time.time() - last_redrive > self.args.stall_timeout:
+                        print(f"[!] no video for {idle:.0f}s — re-driving live view.")
+                        self.drive_live_view(); last_redrive = time.time()
+                time.sleep(0.5)
+            print("[!] frida session detached (app died?).")
+            return "detached"
+        finally:
+            # stop video delivery BEFORE the caller closes the recorder
+            try: script.unload()
+            except Exception: pass
+            try: session.detach()
+            except Exception: pass
 
 
 def main():
@@ -234,6 +312,8 @@ def main():
     ap.add_argument("--out-dir", default="out_frames", help="output dir (NAS mount, drive letter, or UNC path)")
     ap.add_argument("--mp4", default=None, help="write ONE mp4 here (quick test)")
     ap.add_argument("--fps", type=int, default=10)
+    ap.add_argument("--h264", action="store_true", help="re-encode to H.264 (smaller, but less robust to packet loss; default copies MJPEG)")
+    ap.add_argument("--retention-days", type=int, default=0, help="rolling retention: delete segments older than N days (0 = keep all). ~13.5 GB/day MJPEG, so 7d ~= 95 GB")
     ap.add_argument("--stall-timeout", type=float, default=8.0, help="seconds without a frame before re-driving live view")
     ap.add_argument("--adb", default=default_adb)
     ap.add_argument("--enter-xy", type=lambda s: tuple(map(int, s.split(","))), default=ENTER_APP_XY)
@@ -252,6 +332,10 @@ def main():
 
     recorder = Recorder(args)
     bridge = Bridge(args, recorder)
+    if args.retention_days and args.segment_time:
+        prune_old_segments(args.out_dir, args.retention_days)
+        print(f"[*] retention: keeping ~{args.retention_days} days "
+              f"(~{13.5 * args.retention_days:.0f} GB of MJPEG) in {args.out_dir}")
     deadline = (time.time() + args.seconds) if args.seconds else 0
     print("[*] supervisor starting." + (" (24/7 mode — Ctrl-C to stop)" if args.forever else ""))
     try:
