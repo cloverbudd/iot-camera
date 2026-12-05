@@ -66,6 +66,8 @@ docs/
                        and milestones (handshake is the one long pole)
 scripts/
   cloud_query.py     — query the cloud relay for the camera's live port
+  frida_bridge.js    — phone-tethered NAS bridge: taps inbound cleartext MJPEG
+  bridge_record.py   — host side: reassembles JPEG frames -> files or MP4 (ffmpeg)
   pppp_crypto.py     — the validated PPPP "blanket cipher" (decrypt/encrypt)
   decrypt_oracle.c   — call the REAL vendor .so's cipher function directly
                         (dlopen-on-Linux oracle), bypassing reimplementation risk

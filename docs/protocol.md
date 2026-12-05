@@ -341,3 +341,20 @@ this writing — see `STATUS.md` for how to try it safely (3.3V logic only).
 
 Payloads over ~1024 bytes split into multiple consecutive packets; only
 the first carries this header.
+
+### DRW video chunking + a robust de-framer (confirmed 2026-12-05 live)
+
+On the wire, video rides the `0x0d` DRW channel 1. Each UDP datagram is:
+`0d | seq:2 | 01 | …per-packet DRW header… | payload`. The header is **13
+bytes** on a continuation fragment and 14 on a frame's first fragment (one
+extra leading byte before the JPEG `ff d8`). Fragments carry a `fragidx`
+(`0000`,`0001`,… resetting each frame); a separate 46-byte DRW packet whose
+payload begins `55aa15a8` is the per-frame metadata header above.
+
+**De-framer that needs no exact header parsing** (used by
+`scripts/bridge_record.py`): strip **13 bytes** from every channel-1 packet,
+concatenate the payloads in arrival order, and carve out `ff d8 … ff d9`
+(JPEG SOI→EOI) substrings. Every DRW header, the `55aa15a8` metadata, and the
+stray first-fragment byte all fall **between** frames (outside any `ffd8…ffd9`
+run) and are harmlessly ignored by the marker carver. This reliably yields
+clean ~10 KB 640×480 JPEGs — verified by decoding them and muxing to MP4.

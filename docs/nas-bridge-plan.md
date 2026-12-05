@@ -85,15 +85,21 @@ Remaining is replay + plumbing (M2 onward).
    A **phone-tethered bridge** (below) sidesteps both and works with today's
    tools — likely the better next step.
 
-   **M2-alt (recommended) — phone-tethered bridge.** Let the vendor app on the
-   rooted phone establish the session (it already does relay + handshake + auth +
-   key + `stream`). A frida script hooks the inbound DRW path and forwards the
-   **cleartext MJPEG** (channel-01 `55aa15a8` frames) off-device to the PC/NAS.
-   No relay replication, no key derivation — reuses the proven
-   `frida_session.js`/keepalive stack. This is "phone in the loop" (accepted
-   until M5) and delivers real NAS recording now.
-3. **M3 — Minimal recorder.** PC reassembles MJPEG → `ffmpeg` → MP4 segments on
-   a NAS mount. End-to-end cloud-free recording.
+   **M2-alt — phone-tethered bridge. ✅ WORKING 2026-12-05.** The vendor app on
+   the rooted phone establishes the session (relay + handshake + auth + key +
+   `stream`); `scripts/frida_bridge.js` hooks inbound `recvfrom`, forwards the
+   channel-1 video packets to the host `scripts/bridge_record.py`, which strips
+   the 13-byte DRW header, carves `ffd8..ffd9`, and writes JPEGs or pipes them
+   to ffmpeg → MP4. Verified end-to-end: captured clean 640×480 frames and a
+   playable MP4, no cloud involved. This is "phone in the loop" (accepted until
+   M5) and is the working path to NAS recording today. Packet-framing analysis
+   tool: `scripts/frida_vidprobe.js`; framing + de-framer documented in
+   `docs/protocol.md`.
+3. **M3 — Minimal recorder. ✅ CORE DONE 2026-12-05 (phone-tethered).**
+   `scripts/bridge_record.py` reassembles MJPEG and writes JPEGs or an MP4 via
+   ffmpeg (`--mp4`). Proven end-to-end. Remaining for a real deployment: point
+   the output at a NAS mount (SMB/NFS) and add timed segmenting
+   (`-f segment -segment_time`).
 4. **M4 — RTSP republish + supervision.** `mediamtx` local RTSP for NVR
    integration; auto-reconnect, segment rotation, per-session port re-query →
    true 24/7.
