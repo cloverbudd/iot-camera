@@ -24,7 +24,7 @@ record.
 | Stage | What it is | Status |
 |---|---|---|
 | 1. Discovery | Learn the camera's current session port | ✅ **done** — `scripts/cloud_query.py` (cloud relay, no phone). LAN broadcast search is an alternative. |
-| 2. Session handshake | PPPP `0x11` punch + token so the camera opens a session | ❌ **UNSOLVED — the long pole.** Camera ignores our self-generated token (see `docs/protocol.md` handshake + `0x2c` notes). |
+| 2. Session handshake | PPPP `0x11` punch + token so the camera opens a session | ✅ **SOLVED 2026-12-05** by live capture. The handshake is **camera-initiated**: the client announces (broadcast `0x02`/`0x22` + relay `0x28`/`0x2c`), the camera sends the `0x11` punch with its token, the client echoes it, then `0b`/`0c` ack. Full annotated sequence in `docs/protocol.md` → "Session establishment". Not yet replayed from a PC (that's M2). |
 | 3. Control channel | Send encrypted `check_user` (auth) then `stream` (start video) | ⚙️ cipher **solved & validated** (`e_init`/`e_c_e_b`, this PR). Needs the per-session key: today captured live via frida (`frida_capture.js`); offline derivation not yet done. |
 | 4. Media receive | Read DRW frames, reassemble MJPEG (32-byte header, payloads >~1024 B split across packets) | 🟡 format **documented** (`docs/protocol.md` video frame format); receiver not yet written. |
 | 5. Output | Write to NAS | 🟡 straightforward engineering once 2–4 work (see below). |
@@ -46,26 +46,24 @@ concern.
   ordinary camera and gives you motion detection, retention policy, and a UI
   for free. **We become the ONVIF/RTSP server the camera refuses to be.**
 
-## The blocker and how root now unblocks it
+## The blocker — now solved by observation
 
-Stage 2 (handshake) is the only thing between us and a working recorder, and
-the rooted phone + proven frida hooks make it tractable by **observation**
-instead of guessing byte layouts:
+Stage 2 (handshake) was the only thing between us and a working recorder. It is
+now **solved** (M1 done): `scripts/frida_session.js` hooked
+`sendto`/`recvfrom`/`send`/`recv` on the rooted phone and captured two full,
+consistent sessions. Root finding: the handshake is **camera-initiated** — the
+client announces, the camera punches first with its token, the client echoes.
+Our earlier dead end (invent a token, send it, wait) had the direction wrong.
+Full annotated sequence: `docs/protocol.md` → "Session establishment — SOLVED".
 
-- Capture a full real LAN session from the app: `PCAPdroid` (or a pcap on the
-  AP) for the wire bytes **plus** a frida hook on the native send/recv path
-  (`hl_p2p_write` and its read counterpart) to see the exact handshake packet
-  sequence, the token value, and the timing the camera actually accepts.
-- Diff that against our `cloud_query.py` + `0x2c`/`0x11` attempts to find what
-  field or step we're getting wrong (suspected: the `0102000000020000` /
-  `5a000000` / `5a000100` middle fields of the `0x2c` registration, or a
-  missing ack step).
+Remaining is replay + plumbing (M2 onward).
 
 ## Milestones
 
-1. **M1 — Capture a real session (now feasible).** Rooted phone: simultaneous
-   pcap + frida on `hl_p2p_write`/read. Deliverable: the exact
-   handshake→`check_user`→`stream` byte sequence the camera accepts.
+1. **M1 — Capture a real session. ✅ DONE 2026-12-05.** `scripts/frida_session.js`
+   on the rooted phone captured two full sessions at the socket layer. Delivered
+   the exact announce→punch→echo→ack→encrypted-`0x0d`→MJPEG sequence; the
+   camera-initiated handshake is documented in `docs/protocol.md`.
 2. **M2 — Replay handshake from PC.** Reproduce M1's sequence standalone; prove
    the camera opens a session and MJPEG DRW frames arrive.
 3. **M3 — Minimal recorder.** PC reassembles MJPEG → `ffmpeg` → MP4 segments on

@@ -139,18 +139,19 @@ If that key matches, the control channel is solved and the rest (sending
 our own commands, requesting the video stream) is just replaying the
 already-fully-understood wire framing in `docs/protocol.md`.
 
-## Secondary unresolved thing (same root cause, probably)
+## Secondary unresolved thing ✅ SOLVED 2026-12-05 (live socket capture)
 
-The LAN handshake (client sends a self-generated session token to the
-camera's current UDP port) gets no reply even when the port was *just*
-learned fresh from the cloud relay and the token is freshly generated.
-This may resolve itself once (or alongside) the real key/handshake timing
-is observed live on the rooted phone — the real app may be doing an
-additional step (e.g. registering the token via the `0x2c` relay packet
-with fields we haven't matched) that's easier to see by watching the real
-app than by guessing byte layouts. Capture one more full session, this
-time on a rooted phone, with simultaneous PCAPdroid + a BTSnoop pairing
-capture + the gdb session above, all started together.
+**Resolved.** The LAN handshake failed before because we had the direction
+backwards: we sent a *self-generated* token to the camera and waited. In the
+real app the **camera initiates** — it sends the first `0x11` punch carrying
+its own token, and the client just **echoes** it (camera token + client token +
+client device-id `22ff3401`). A standalone client can't invent the token; it
+must announce itself (broadcast `0x02`/`0x22` + relay `0x28`/`0x2c`) and then
+**listen** for the camera's punch. Captured live on the rooted phone with
+`scripts/frida_session.js` (two consistent sessions). Full annotated sequence:
+`docs/protocol.md` → "Session establishment — SOLVED". This was the one long
+pole for NAS recording; next step is M2 in `docs/nas-bridge-plan.md` (replay the
+handshake from a PC).
 
 ## What NOT to re-try (already exhausted, won't help)
 

@@ -42,13 +42,15 @@ If you're picking this back up: read `STATUS.md` first, then
   not match the key actually used when a real session sends a real
   command. Resolving this needs the real phone app, live, mid-command —
   see `STATUS.md`.
-- The exact LAN handshake acceptance rule (why a freshly-generated session
-  token sent straight to the camera gets no reply) is also unresolved,
-  likely for a related reason. **This is now the one long pole** for the
-  end goal (NAS recording) — the rooted phone makes it solvable by
-  observing a real session. The camera exposes **no RTSP/ONVIF/HTTP**
-  (port-scan confirmed), so NAS recording needs our own PPPP→media bridge:
-  see [`docs/nas-bridge-plan.md`](docs/nas-bridge-plan.md).
+- ~~The LAN handshake acceptance rule~~ **SOLVED 2026-12-05** by live
+  socket capture: the handshake is *camera-initiated* (the camera punches
+  first with its token, the client echoes) — we previously had the
+  direction backwards. See `docs/protocol.md` → "Session establishment".
+
+The camera exposes **no RTSP/ONVIF/HTTP** (port-scan confirmed), so NAS
+recording needs our own PPPP→media bridge. With the cipher and the
+handshake both solved, what's left is replay + plumbing — see
+[`docs/nas-bridge-plan.md`](docs/nas-bridge-plan.md).
 
 ## Repo layout
 

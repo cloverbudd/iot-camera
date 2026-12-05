@@ -2,4 +2,5 @@
 # command buffers (may include the device password). Never commit.
 /capture.log
 /validate.log
+/session.log
 *.capture.log
