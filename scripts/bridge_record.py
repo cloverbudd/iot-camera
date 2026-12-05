@@ -113,13 +113,23 @@ class Recorder:
             venc = ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
         else:
             venc = ["-c:v", "copy"]
-        in_args = ["-f", "image2pipe", "-framerate", str(args.fps),
+        # Timestamp each frame by its real ARRIVAL time, not a fixed cadence.
+        # The camera delivers variable, bursty fps (~6-8, not a steady 10) and
+        # ~2% of frames drop to packet loss. If we assumed "-framerate 10" (CFR)
+        # ffmpeg would stamp every frame 0.1s apart regardless of when it really
+        # arrived, so playback ran fast/jerky and segment lengths were wrong.
+        # -use_wallclock_as_timestamps stamps frames as they're read; passthrough
+        # keeps those PTS, so the video plays at true real-time speed (VFR) and
+        # --segment-time N means N real seconds. --fps is the fallback cadence
+        # only (still used for JPEG-file mode / if wallclock yields nothing).
+        in_args = ["-f", "image2pipe", "-use_wallclock_as_timestamps", "1",
                    "-c:v", "mjpeg", "-i", "-"]
+        tmode = ["-fps_mode", "passthrough"]
         if args.segment_time:
             os.makedirs(args.out_dir, exist_ok=True)
             pattern = os.path.join(args.out_dir, "cam_%Y%m%d_%H%M%S.mp4")
             self.ff = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc,
+                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, *tmode,
                  "-f", "segment", "-segment_time", str(args.segment_time),
                  "-reset_timestamps", "1", "-strftime", "1", pattern],
                 stdin=subprocess.PIPE)
@@ -132,7 +142,7 @@ class Recorder:
                   f"{os.path.abspath(args.out_dir)}")
         elif args.mp4:
             self.ff = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, args.mp4],
+                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, *tmode, args.mp4],
                 stdin=subprocess.PIPE)
             print(f"[*] recording single MP4 -> {args.mp4}")
         else:
@@ -311,7 +321,7 @@ def main():
     ap.add_argument("--segment-time", type=int, default=0, help="MP4 segment length in seconds (enables NAS segmenting)")
     ap.add_argument("--out-dir", default="out_frames", help="output dir (NAS mount, drive letter, or UNC path)")
     ap.add_argument("--mp4", default=None, help="write ONE mp4 here (quick test)")
-    ap.add_argument("--fps", type=int, default=10)
+    ap.add_argument("--fps", type=int, default=10, help="fallback cadence only; real timing comes from frame arrival (wallclock timestamps)")
     ap.add_argument("--h264", action="store_true", help="re-encode to H.264 (smaller, but less robust to packet loss; default copies MJPEG)")
     ap.add_argument("--retention-days", type=int, default=0, help="rolling retention: delete segments older than N days (0 = keep all). ~13.5 GB/day MJPEG, so 7d ~= 95 GB")
     ap.add_argument("--stall-timeout", type=float, default=8.0, help="seconds without a frame before re-driving live view")
