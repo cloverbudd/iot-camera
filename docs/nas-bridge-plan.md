@@ -64,8 +64,34 @@ Remaining is replay + plumbing (M2 onward).
    on the rooted phone captured two full sessions at the socket layer. Delivered
    the exact announce→punch→echo→ack→encrypted-`0x0d`→MJPEG sequence; the
    camera-initiated handshake is documented in `docs/protocol.md`.
-2. **M2 — Replay handshake from PC.** Reproduce M1's sequence standalone; prove
-   the camera opens a session and MJPEG DRW frames arrive.
+2. **M2 — Replay handshake from PC. ⚠️ ATTEMPTED 2026-12-05 — blocked on the
+   relay rendezvous.** Built `scripts/p2p_client.py` (announce → listen for the
+   camera's `0x11` punch → echo → `0b`/`0c` ack). Tested live against the camera
+   from a LAN PC (firewall opened for inbound UDP). Findings:
+   - **The LAN broadcast (`0x02`/`0x22`) alone does NOT make the camera punch.**
+     Even on the same LAN, the app relies on the **cloud relay** to coordinate
+     the punch (the punch in the M1 capture arrived right after the `0x28` relay
+     exchange, not from the broadcast).
+   - **The relay ignores our `0x28` query** because it carries only a random
+     client session nonce, not the camera's identity. The relay coordinates a
+     punch only for a camera it can identify/associate (account + DID binding).
+     The 16-byte blob is NOT the blanket-encrypted DID (tried PSKs
+     camera/SHIX/SSD@cs2-network. — none yield `d6bf0500`/`IOTA`).
+   - So a fully standalone client needs the **relay protocol reversed**
+     (how the client proves which camera it wants: the encrypted `0x2c`
+     registration fields + account/DID binding), which is a real sub-project.
+   - **And even once a session opens, video needs the per-session key (M5).**
+   Conclusion: the no-phone path is gated on BOTH relay-protocol RE and M5.
+   A **phone-tethered bridge** (below) sidesteps both and works with today's
+   tools — likely the better next step.
+
+   **M2-alt (recommended) — phone-tethered bridge.** Let the vendor app on the
+   rooted phone establish the session (it already does relay + handshake + auth +
+   key + `stream`). A frida script hooks the inbound DRW path and forwards the
+   **cleartext MJPEG** (channel-01 `55aa15a8` frames) off-device to the PC/NAS.
+   No relay replication, no key derivation — reuses the proven
+   `frida_session.js`/keepalive stack. This is "phone in the loop" (accepted
+   until M5) and delivers real NAS recording now.
 3. **M3 — Minimal recorder.** PC reassembles MJPEG → `ffmpeg` → MP4 segments on
    a NAS mount. End-to-end cloud-free recording.
 4. **M4 — RTSP republish + supervision.** `mediamtx` local RTSP for NVR
