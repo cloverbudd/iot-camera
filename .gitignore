@@ -1,0 +1,5 @@
+# frida capture outputs — contain live session-key material and plaintext
+# command buffers (may include the device password). Never commit.
+/capture.log
+/validate.log
+*.capture.log

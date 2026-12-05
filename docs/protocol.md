@@ -128,8 +128,22 @@ NativeCaller.AnPanStartPPPP(did, "", "")          [Java, smali-traced — only
 This is a **different, vendor-specific, undocumented cipher** ("HLP2P"
 internally), NOT `cs2p2p__P2P_Proprietary_Encrypt`. Key facts about it:
 
-- Frame before encryption: `0x58 | 06 0a a0 80 | u32LE(json_len) | json`,
-  **zero-padded** (not PKCS#7) to `((1+framelen) & ~15) + 16` bytes.
+- Frame before encryption (CORRECTED 2026-12-05 from live `e_c_e_b` buffer
+  dumps — the earlier `0x58` reading was wrong):
+  ```
+  fa 00 00 00 | <1 byte, varies per packet> | 06 0a a0 80 | u32LE(json_len) | json
+  ```
+  **zero-padded** (not PKCS#7) up to a 16-byte multiple (the padded length is
+  what's passed to `e_c_e_b` as its length arg). The leading `fa 00 00 00` is a
+  constant prefix; the byte before the `06 0a a0 80` magic VARIES per packet
+  (observed `0x54`/`0x84`/`0x43`/`0x47`) — the old notes mistook it for a fixed
+  `0x58`, which is why the `looksLikeFrame` magic check never matched v5.0.0.
+  Example live plaintext buffer (cmd 101 `get_parms`):
+  `fa000000 43 060aa080 3b000000 7b22636d64223a3130312c2270726f223a...` =
+  `{"cmd":101,"pro":"get_parms","user":"admin","pwd":"..."}`.
+- `e_c_e_b(ctx, buf, len, …)` encrypts `buf` **in place** under the key held in
+  `ctx` (ctx's first 16 bytes == the key). Confirmed live: plaintext JSON in,
+  wire ciphertext out, same buffer. Capture it with `scripts/frida_validate.js`.
 - `e_init(ctx, key16, table16)` takes **two** 16-byte buffers (key AND
   table) — ruling out textbook AES-128, which takes only a key. This is an
   AES-*shaped* but custom cipher.
@@ -157,8 +171,20 @@ internally), NOT `cs2p2p__P2P_Proprietary_Encrypt`. Key facts about it:
   native oracle calling `hl_p2p_init()` + `hl_encrypt()` end-to-end in one
   process). The cipher implementation is proven correct; the **key
   material captured at `hl_p2p_init()` time is not what's actually used
-  by a live `hl_p2p_write()` call** during a real session. See
-  `STATUS.md` for why the fix needs a rooted phone.
+  by a live `hl_p2p_write()` call** during a real session.
+
+- **✅ RESOLVED 2026-12-05 (rooted Pixel 3a + frida live hook).** Hooking
+  `e_init` and tagging each call by whether it's inside a live `hl_p2p_write`
+  shows two distinct keys:
+  - `@init` (at `hl_p2p_init` time): the ASCII `099A150E83972A43` above — the
+    decoy that never decrypted anything.
+  - `@WRITE` (during a real `hl_p2p_write`): a DIFFERENT, 16 raw-byte binary
+    key — **this is the real session key**, and it rotates every session.
+  The `table16` is stable (`"06E0828810773EB0"`) across both. Validated by
+  dumping `e_c_e_b`'s in-place buffers (plaintext JSON → wire ciphertext under
+  the `@WRITE` key). Reproduce live with `scripts/frida_capture.js` (capture) /
+  `scripts/frida_validate.js` (plaintext↔ciphertext proof). Full recipe:
+  `STATUS.md` RESOLVED section + `scripts/README.md`.
 
 ## BLE pairing (WiFi provisioning)
 
