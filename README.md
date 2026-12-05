@@ -23,6 +23,9 @@ If you're picking this back up: read `STATUS.md` first, then
   required.
 - **Video channel is cleartext MJPEG** — no cipher needed at all once a
   session is open.
+- **Control-channel cipher is solved** — the live HLP2P session key is
+  captured and validated via frida on a rooted phone
+  (`scripts/frida_capture.js` / `frida_validate.js`; see `STATUS.md`).
 - **The `0x2c` cloud-registration packet's cipher is fully solved and
   validated** (`scripts/pppp_crypto.py`) — this is the one part of the
   documented public "PPPP" protocol family's blanket cipher that we proved
@@ -41,7 +44,11 @@ If you're picking this back up: read `STATUS.md` first, then
   see `STATUS.md`.
 - The exact LAN handshake acceptance rule (why a freshly-generated session
   token sent straight to the camera gets no reply) is also unresolved,
-  likely for a related reason.
+  likely for a related reason. **This is now the one long pole** for the
+  end goal (NAS recording) — the rooted phone makes it solvable by
+  observing a real session. The camera exposes **no RTSP/ONVIF/HTTP**
+  (port-scan confirmed), so NAS recording needs our own PPPP→media bridge:
+  see [`docs/nas-bridge-plan.md`](docs/nas-bridge-plan.md).
 
 ## Repo layout
 
@@ -53,6 +60,8 @@ docs/
                        cloud relay, handshake, cipher analysis)
   investigation-log.md — chronological findings, every dead end and why,
                        so nobody repeats them
+  nas-bridge-plan.md   — the end-goal recorder: architecture, stage status,
+                       and milestones (handshake is the one long pole)
 scripts/
   cloud_query.py     — query the cloud relay for the camera's live port
   pppp_crypto.py     — the validated PPPP "blanket cipher" (decrypt/encrypt)

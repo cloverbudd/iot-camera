@@ -33,6 +33,21 @@ things already documented elsewhere):
 - **Only the JSON control channel (channel 0, `MSG_DRW` opcode) is
   encrypted** — commands like `check_user`, `get_parms`, `stream`, etc.
 
+## No standard interfaces (RTSP / ONVIF / HTTP) — confirmed by port scan
+
+The camera is a **pure UDP P2P device**: it exposes no RTSP, ONVIF, or web
+interface, so it **cannot** be recorded directly by a standard NVR/NAS
+(Synology Surveillance Station, Frigate, Blue Iris, etc.). NAS recording
+requires our own PPPP→media bridge — see `docs/nas-bridge-plan.md`.
+
+Verified 2026-12-05 from a host on the same LAN (`192.168.4.0/22`): camera at
+`192.168.4.44` (MAC `c8:55:70:0f:be:68`), ICMP up, but a full TCP scan of
+`1–1024` plus all common camera/DVR high-ports (`554/8554/10554` RTSP,
+`80/8080/8899/2020/3702` ONVIF/HTTP, `8000` Hikvision, `37777` Dahua,
+`34567` XMeye, …) found **zero open TCP ports**. The camera's LAN IP is
+DHCP-assigned and has changed over time (was `192.168.4.99`); find it by MAC
+(`c8:55:70:0f:be:68`) in a neighbor/ARP table rather than assuming an IP.
+
 ## Wire framing (confirmed via live capture + disassembly)
 
 LAN packets observed between app and camera use this literal, mostly
