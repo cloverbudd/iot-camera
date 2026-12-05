@@ -97,9 +97,22 @@ Remaining is replay + plumbing (M2 onward).
    `docs/protocol.md`.
 3. **M3 — Minimal recorder. ✅ CORE DONE 2026-12-05 (phone-tethered).**
    `scripts/bridge_record.py` reassembles MJPEG and writes JPEGs or an MP4 via
-   ffmpeg (`--mp4`). Proven end-to-end. Remaining for a real deployment: point
-   the output at a NAS mount (SMB/NFS) and add timed segmenting
-   (`-f segment -segment_time`).
+   ffmpeg (`--mp4`). Proven end-to-end.
+
+   **24/7 supervisor added 2026-12-05 (`--forever`).** Respawns the app on
+   crash/detach, writes timestamped MP4 segments to a NAS mount
+   (`--segment-time N --out-dir Z:/cam` or a UNC path), keeps the screen on,
+   and re-drives live view on stall. The auto-drive is **state-aware**: it
+   reads the focused activity (`dumpsys window | mCurrentFocus`) and, rather
+   than firing fixed taps, brings the app forward if it fell to the home
+   screen, taps "Enter App" only on `PermissionCheckActivity`, then taps play.
+   (An earlier blind-tap version mis-navigated the app out to the launcher and
+   captured no video — hence the state machine.) **Live re-test of the
+   state-aware `--forever` run against the camera is still pending**; the
+   quick-test (fixed-frame) path and the de-framer are proven.
+
+   Remaining for a real deployment: confirm the NAS mount path with the user
+   and validate a long segmenting run.
 4. **M4 — RTSP republish + supervision.** `mediamtx` local RTSP for NVR
    integration; auto-reconnect, segment rotation, per-session port re-query →
    true 24/7.
