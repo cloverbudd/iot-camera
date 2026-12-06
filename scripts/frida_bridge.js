@@ -38,17 +38,29 @@ function installJava() { Java.perform(function () {
 }); }
 try { installJava(); } catch (e) { setTimeout(installJava, 1500); }
 
+// The DRW header carries a 2-byte sequence number (bytes 1..2, big-endian) that
+// is shared across the control channel (0) and the video channel (1) — a single
+// monotonic counter per inbound stream. (The ack channel 8 has its own separate
+// counter and is ignored.) The camera's UDP delivery REORDERS ~8% of packets and
+// loses <1%; the app reorders by this seq before decoding. We forward the seq so
+// the host can do the same: buffer, reorder, and drop only frames that span a
+// genuine loss. Video packets carry their payload; control packets forward just
+// the seq (a continuity marker) so a legit control packet isn't mistaken for a
+// lost video packet.
 var rf = resolveGlobal('recvfrom');
 Interceptor.attach(rf, {
   onEnter: function (a) { this.buf = a[1]; this.sa = a[4]; },
   onLeave: function (r) {
-    var n = r.toInt32(); if (n <= 20) return;
+    var n = r.toInt32(); if (n <= 4) return;
     try {
       if (Memory.readU8(this.buf) !== 0x0d) return;          // DRW only
-      if (Memory.readU8(this.buf.add(3)) !== 0x01) return;    // video channel only
+      var chan = Memory.readU8(this.buf.add(3));
+      if (chan !== 0 && chan !== 1) return;                  // control + video share the seq counter
       var ip = parseSA(this.sa); if (!ip || ip.indexOf(CAM_PREFIX) !== 0) return;
-      send({ t: 'v', n: n }, Memory.readByteArray(this.buf, n));
+      var seq = (Memory.readU8(this.buf.add(1)) << 8) | Memory.readU8(this.buf.add(2));
+      if (chan === 1) send({ t: 'v', seq: seq }, Memory.readByteArray(this.buf, n));
+      else send({ t: 'c', seq: seq });                       // control: seq marker only, no payload
     } catch (e) {}
   },
 });
-console.log('[*] bridge video tap installed — open live view.');
+console.log('[*] bridge video tap installed (seq-ordered) — open live view.');

@@ -22,10 +22,13 @@ Two modes:
   Sizing: ~13.5 GB/day of MJPEG (3d ~= 40 GB, 7d ~= 95 GB); --h264 is ~5-8x
   smaller but less tolerant of packet loss.
 
-De-framer (from scripts/frida_vidprobe.js analysis): strip the 13-byte DRW
-header from every channel-1 packet, concatenate, and carve ffd8..ffd9 (JPEG
-SOI..EOI). All DRW headers / 55aa15a8 metadata / stray bytes fall BETWEEN
-frames and are ignored — no exact header parsing needed. See docs/protocol.md.
+De-framer: the camera's UDP stream reorders ~8% of packets and loses <1% (so a
+naive arrival-order concatenate corrupts ~20% of multi-packet frames — green
+bottoms). We use the DRW sequence number (bytes 1..2, shared by control ch0 +
+video ch1) to REORDER packets back into sequence (Reorderer), then carve
+ffd8..ffd9 and drop any frame that spans a genuine loss or lost its own EOI
+(Deframer). This recovers the reordered frames; only true-loss frames are
+dropped (~2%). Strip the 13-byte DRW header per packet. See docs/protocol.md.
 """
 import argparse, glob, os, subprocess, sys, threading, time
 
@@ -69,28 +72,115 @@ LIST_ACT = "NUIMainActivity"           # device list (tap play here)
 LIVE_ACT = "CameraLiveActivity"        # live view (video flowing) — the goal
 
 
-class Reassembler:
-    def __init__(self):
-        self.buf = bytearray()
+class Reorderer:
+    """Put the camera's UDP packets back into sequence order.
 
-    def feed(self, payload: bytes):
-        self.buf += payload
+    The camera reorders ~8% of packets and loses <1% (measured live). Each DRW
+    packet carries a 2-byte sequence number shared by the control (0) and video
+    (1) channels. We buffer packets and release them strictly in seq order, so a
+    frame's bytes are reassembled correctly even when they arrived scrambled.
+
+    Emits a list of events in order:
+      * ('data', pkt)  — a video packet's raw bytes, now in sequence;
+      * ('loss',)      — the expected seq never arrived within `window` packets,
+                         i.e. a genuine drop; the de-framer taints the frame
+                         currently spanning it.
+    Control packets occupy a seq but produce no event (they just keep the
+    counter continuous so a control packet isn't mistaken for a lost video one).
+    """
+    def __init__(self, window=96):
+        self.store = {}          # seq -> ('v', pkt) | ('c', None)
+        self.expected = None     # next seq to release (u16)
+        self.window = window
+
+    def push(self, seq, kind, pkt):
+        if self.expected is not None:
+            # drop stale packets already behind the release point (late dup/reorder)
+            if ((seq - self.expected) & 0xFFFF) >= 0x8000:
+                return []
+        else:
+            self.expected = seq
+        self.store[seq] = (kind, pkt)
         out = []
         while True:
-            soi = self.buf.find(SOI)
-            if soi < 0:
-                if len(self.buf) > 4:
-                    del self.buf[:-1]
+            if self.expected in self.store:
+                k, p = self.store.pop(self.expected)
+                if k == 'v':
+                    out.append(('data', p))
+                self.expected = (self.expected + 1) & 0xFFFF
+            elif len(self.store) > self.window:
+                # the gap at `expected` is too old to still be in flight — a real
+                # loss. Skip it (taint the current frame) and keep draining.
+                out.append(('loss',))
+                self.expected = (self.expected + 1) & 0xFFFF
+            else:
                 break
-            eoi = self.buf.find(EOI, soi + 2)
+        return out
+
+
+class Deframer:
+    """Carve JPEG frames (ffd8..ffd9) from the in-order payload stream, dropping
+    any frame that spans a loss or whose own EOI went missing.
+
+    Fed per-packet payloads (DRW header already stripped) and loss markers:
+      * on_data(payload) -> list of complete, clean JPEG frames;
+      * on_loss()        -> taints the in-progress frame so it's dropped.
+    A frame is dropped if (a) a loss occurred between its SOI and EOI, or (b) a
+    new SOI appears before this frame's EOI (its tail was lost, so it ran into
+    the next frame) — in which case we restart cleanly at the inner SOI.
+    """
+    MAXFRAME = 300_000
+
+    def __init__(self):
+        self.frame = bytearray()
+        self.inframe = False
+        self.dirty = False
+        self.scan = 2            # where to resume the EOI search within frame
+
+    def reset(self):
+        self.frame = bytearray(); self.inframe = False
+        self.dirty = False; self.scan = 2
+
+    def on_loss(self):
+        if self.inframe:
+            self.dirty = True
+        return []
+
+    def _start(self, data, i):
+        self.frame = bytearray(data[i:]); self.inframe = True
+        self.dirty = False; self.scan = 2
+
+    def on_data(self, payload):
+        out = []
+        if not self.inframe:
+            i = payload.find(SOI)
+            if i < 0:
+                return out
+            self._start(payload, i)
+        else:
+            self.frame += payload
+        while True:
+            if len(self.frame) > self.MAXFRAME:
+                self.reset(); break
+            eoi = self.frame.find(EOI, max(self.scan, 2))
             if eoi < 0:
-                if soi > 0:
-                    del self.buf[:soi]
-                if len(self.buf) > 4_000_000:
-                    del self.buf[: len(self.buf) - 1_000_000]
+                self.scan = max(len(self.frame) - 1, 2)
                 break
-            out.append(bytes(self.buf[soi:eoi + 2]))
-            del self.buf[:eoi + 2]
+            inner = self.frame.find(SOI, 2)
+            if 0 <= inner < eoi:
+                # this frame's EOI was lost; it ran into the next frame's SOI.
+                del self.frame[:inner]
+                self.dirty = False; self.scan = 2
+                continue
+            if not self.dirty:
+                out.append(bytes(self.frame[:eoi + 2]))
+            rest = bytes(self.frame[eoi + 2:])
+            self.reset()
+            j = rest.find(SOI)
+            if j >= 0:
+                self._start(rest, j)
+                continue
+            break
         return out
 
 
@@ -107,31 +197,44 @@ class Recorder:
         # the mjpeg decoder error out ("Invalid data"), so too few frames
         # decode to ever finalize a segment — zero output. Copy passes frames
         # through untouched; every JPEG is a keyframe, so segment cuts are
-        # clean at any frame. 640x480 modest-bitrate MJPEG, so size is fine.
-        # --h264 re-encodes instead (smaller files, but less robust to loss).
+        # THIS CAMERA'S MJPEG NEEDS CONTINUOUS DECODER CONTEXT. A frame decoded
+        # cold renders GREEN until the mjpeg decoder warms up over the stream —
+        # even though every frame carries its own DQT/SOF/DHT (confirmed: known-
+        # good frames decode 100% green in isolation, fine in-stream). With
+        # -c:v copy each .mp4 segment is an INDEPENDENT mjpeg stream, so a player
+        # cold-decodes each segment and its first ~0.3-2s render green. So for
+        # segmented recording we RE-ENCODE to H.264: ffmpeg decodes the continuous
+        # (warm) stream and writes H.264 with real IDR keyframes, so every segment
+        # decodes cleanly from frame 0. We drop loss/reorder-corrupted frames
+        # upstream (Reorderer/Deframer), so the stream fed to the encoder is
+        # already clean — the old "h264 is fragile to packet loss" caveat no longer
+        # applies. --no-h264 falls back to raw MJPEG copy (less CPU, but
+        # reintroduces the per-segment cold-decode green). Single-file --mp4 mode
+        # can safely copy: it's one continuous stream, no cold segment starts.
         if args.h264:
-            venc = ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+            venc = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-crf", "23"]
         else:
             venc = ["-c:v", "copy"]
-        # Timestamp each frame by its real ARRIVAL time, not a fixed cadence.
-        # The camera delivers variable, bursty fps (~6-8, not a steady 10) and
-        # ~2% of frames drop to packet loss. If we assumed "-framerate 10" (CFR)
-        # ffmpeg would stamp every frame 0.1s apart regardless of when it really
-        # arrived, so playback ran fast/jerky and segment lengths were wrong.
-        # -use_wallclock_as_timestamps stamps frames as they're read; passthrough
-        # keeps those PTS, so the video plays at true real-time speed (VFR) and
-        # --segment-time N means N real seconds. --fps is the fallback cadence
-        # only (still used for JPEG-file mode / if wallclock yields nothing).
+        # Real-time VFR via wallclock timestamps (so --segment-time N == N real
+        # seconds). The reorder buffer releases frames in BURSTS, which can share a
+        # wallclock timestamp; -fps_mode vfr drops frames whose PTS is <= the
+        # previous one, keeping timestamps strictly monotonic into the muxer.
         in_args = ["-f", "image2pipe", "-use_wallclock_as_timestamps", "1",
                    "-c:v", "mjpeg", "-i", "-"]
-        tmode = ["-fps_mode", "passthrough"]
+        tmode = ["-fps_mode", "vfr"]
         if args.segment_time:
             os.makedirs(args.out_dir, exist_ok=True)
             pattern = os.path.join(args.out_dir, "cam_%Y%m%d_%H%M%S.mp4")
+            seg_opts = ["-f", "segment", "-segment_time", str(args.segment_time),
+                        "-reset_timestamps", "1", "-strftime", "1"]
+            if args.h264:
+                # force an IDR keyframe exactly at each segment boundary so every
+                # segment starts self-decodable AND is the requested length
+                seg_opts = ["-force_key_frames",
+                            f"expr:gte(t,n_forced*{args.segment_time})"] + seg_opts
             self.ff = subprocess.Popen(
                 ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, *tmode,
-                 "-f", "segment", "-segment_time", str(args.segment_time),
-                 "-reset_timestamps", "1", "-strftime", "1", pattern],
+                 *seg_opts, pattern],
                 stdin=subprocess.PIPE)
             # Show the RESOLVED absolute dir — a half-escaped UNC path (e.g.
             # a single-backslash "\host\share" from a shell that ate the other
@@ -176,12 +279,18 @@ class Bridge:
     def __init__(self, args, recorder):
         self.args = args
         self.rec = recorder
-        self.asm = Reassembler()
+        self.reorder = Reorderer()
+        self.deframer = Deframer()
         self.last_frame = 0.0
         self.pkts = 0
 
+    def _target(self):
+        # -s <serial> for a networked device (e.g. redroid 192.168.4.200:5555),
+        # else -d for the single local USB device (the old phone setup).
+        return ["-s", self.args.adb_serial] if self.args.adb_serial else ["-d"]
+
     def _adb(self, *a):
-        subprocess.run([self.args.adb, "-d", "shell", *a],
+        subprocess.run([self.args.adb, *self._target(), "shell", *a],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _tap(self, xy):
@@ -190,7 +299,7 @@ class Bridge:
     def _focus(self):
         """Return the currently focused window line (contains the activity)."""
         try:
-            r = subprocess.run([self.args.adb, "-d", "shell", "dumpsys", "window"],
+            r = subprocess.run([self.args.adb, *self._target(), "shell", "dumpsys", "window"],
                                capture_output=True, text=True, timeout=10)
             for line in r.stdout.splitlines():
                 if "mCurrentFocus" in line:
@@ -238,21 +347,62 @@ class Bridge:
             time.sleep(0.8)
         return LIVE_ACT in self._focus()
 
+    def _emit(self, events):
+        for ev in events:
+            if ev[0] == 'data':
+                for jpeg in self.deframer.on_data(ev[1][HEADER:]):
+                    self.last_frame = time.time()
+                    self.rec.write(jpeg)
+            else:  # ('loss',)
+                self.deframer.on_loss()
+
     def on_message(self, message, data):
-        if message.get("type") == "send" and data and message["payload"].get("t") == "v":
-            self.pkts += 1
-            for jpeg in self.asm.feed(data[HEADER:]):
-                self.last_frame = time.time()
-                self.rec.write(jpeg)
+        if message.get("type") == "send":
+            p = message["payload"]
+            t = p.get("t")
+            if t == "v" and data is not None:
+                self.pkts += 1
+                self._emit(self.reorder.push(p["seq"], 'v', data))
+            elif t == "c":
+                self._emit(self.reorder.push(p["seq"], 'c', None))
         elif message.get("type") == "error":
             print("[script error]", message.get("stack") or message.get("description"))
 
+    def _pidof(self):
+        try:
+            r = subprocess.run([self.args.adb, *self._target(), "shell", "pidof", PKG],
+                               capture_output=True, text=True, timeout=10)
+            s = r.stdout.strip()
+            return int(s.split()[0]) if s else None
+        except Exception:
+            return None
+
     def run_session(self, device, deadline):
         """One frida session lifecycle. Always detaches before returning so no
-        video packets arrive after the recorder's ffmpeg pipe is closed."""
-        print(f"[*] spawning {PKG} ...")
-        pid = device.spawn([PKG])
-        session = device.attach(pid)
+        video packets arrive after the recorder's ffmpeg pipe is closed.
+
+        Two acquisition modes:
+          * spawn (default): frida spawns the app and keeps it alive itself.
+          * --attach: attach to the already-running app (held alive by a
+            separate keepalive process/service). This is the robust path for the
+            redroid appliance — a freshly spawned app can land in a stale 'device
+            offline' state, whereas the keepalive-held app reliably streams.
+        """
+        # fresh sequence state per session (a reconnect restarts the seq counter)
+        self.reorder = Reorderer()
+        self.deframer = Deframer()
+        if self.args.attach:
+            pid = self._pidof()
+            if not pid:
+                print("[!] app not running yet (waiting for keepalive to spawn it).")
+                time.sleep(3)
+                return "stall"
+            print(f"[*] attaching to running {PKG} pid {pid} ...")
+            session = device.attach(pid)
+        else:
+            print(f"[*] spawning {PKG} ...")
+            pid = device.spawn([PKG])
+            session = device.attach(pid)
         dead = threading.Event()
         session.on("detached", lambda *_: dead.set())
         with open(os.path.join(os.path.dirname(__file__), "frida_bridge.js"), "r", encoding="utf-8") as f:
@@ -261,7 +411,8 @@ class Bridge:
         script.on("message", self.on_message)
         script.set_log_handler(lambda level, text: print(text))
         script.load()
-        device.resume(pid)
+        if not self.args.attach:
+            device.resume(pid)
         try:
             # drive into live view (polling state machine, confirms the
             # CameraLiveActivity), then confirm actual frames start flowing
@@ -326,6 +477,9 @@ def main():
     ap.add_argument("--retention-days", type=int, default=0, help="rolling retention: delete segments older than N days (0 = keep all). ~13.5 GB/day MJPEG, so 7d ~= 95 GB")
     ap.add_argument("--stall-timeout", type=float, default=8.0, help="seconds without a frame before re-driving live view")
     ap.add_argument("--adb", default=default_adb)
+    ap.add_argument("--frida-dev", default=None, help="frida device id (e.g. 192.168.4.200:5555 for a networked adb device); default uses the USB device")
+    ap.add_argument("--adb-serial", default=None, help="adb -s serial (e.g. 192.168.4.200:5555); default uses -d (single USB device)")
+    ap.add_argument("--attach", action="store_true", help="attach to the already-running app (held alive by a separate keepalive) instead of spawning it; the robust path on the redroid appliance")
     ap.add_argument("--enter-xy", type=lambda s: tuple(map(int, s.split(","))), default=ENTER_APP_XY)
     ap.add_argument("--play-xy", type=lambda s: tuple(map(int, s.split(","))), default=PLAY_XY)
     args = ap.parse_args()
@@ -333,9 +487,10 @@ def main():
         args.frames = 0
         args.seconds = 0
 
-    # keep the phone screen on while plugged in (video needs the UI foregrounded)
+    # keep the screen on while plugged in (video needs the UI foregrounded)
+    _sel = ["-s", args.adb_serial] if args.adb_serial else ["-d"]
     try:
-        subprocess.run([args.adb, "-d", "shell", "svc", "power", "stayon", "true"],
+        subprocess.run([args.adb, *_sel, "shell", "svc", "power", "stayon", "true"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
@@ -351,7 +506,10 @@ def main():
     try:
         while True:
             try:
-                device = frida.get_usb_device(timeout=10)
+                if args.frida_dev:
+                    device = frida.get_device(args.frida_dev, timeout=10)
+                else:
+                    device = frida.get_usb_device(timeout=10)
                 reason = bridge.run_session(device, deadline)
             except frida.ServerNotRunningError:
                 print("[!] frida-server not reachable; retrying in 3s."); time.sleep(3); continue
