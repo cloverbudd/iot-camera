@@ -312,7 +312,21 @@ class Recorder:
         # reintroduces the per-segment cold-decode green). Single-file --mp4 mode
         # can safely copy: it's one continuous stream, no cold segment starts.
         if args.h264:
-            venc = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-crf", "23"]
+            # FIXED GOP so a corrupt source frame can't propagate: this camera's
+            # stream has occasional single-frame entropy glitches (small
+            # horizontal bands) during poor wifi reception, inherent to its link
+            # and NOT something we introduce (reconstruction is byte-perfect;
+            # clean reception records clean). With x264's default ~250-frame GOP
+            # such a glitch is pulled into the reference and SMEARS forward for
+            # many seconds. --keyframe-sec sets the interval; the DEFAULT (0) is
+            # ALL-INTRA (every frame a keyframe), so an isolated glitch is a
+            # single ~100ms flash instead of a lingering band. All-intra also
+            # means each segment decodes warm from frame 0 (no cold-start green).
+            # Cost: ~30-35% larger files than a 1s GOP.
+            kf = 1 if args.keyframe_sec <= 0 else max(1, int(round(args.keyframe_sec * args.fps)))
+            venc = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                    "-crf", "23", "-g", str(kf), "-keyint_min", str(kf),
+                    "-sc_threshold", "0"]
         else:
             venc = ["-c:v", "copy"]
         # Real-time VFR via wallclock timestamps (so --segment-time N == N real
@@ -493,7 +507,9 @@ class MotionRecorder:
         self.clip_path = os.path.join(self.args.out_dir, name)
         in_args = ["-f", "image2pipe", "-framerate", str(self.args.fps),
                    "-c:v", "mjpeg", "-i", "-"]
-        venc = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-crf", "23"]
+        kf = 1 if self.args.keyframe_sec <= 0 else max(1, int(round(self.args.keyframe_sec * self.args.fps)))
+        venc = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                "-crf", "23", "-g", str(kf), "-keyint_min", str(kf), "-sc_threshold", "0"]
         self.ff = subprocess.Popen(
             ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, self.clip_path],
             stdin=subprocess.PIPE)
@@ -614,13 +630,30 @@ class Bridge:
     def _emit(self, events):
         for ev in events:
             if ev[0] == 'data':
-                for jpeg in self.deframer.on_data(ev[1][HEADER:]):
+                for jpeg in self.deframer.on_data(self._payload(ev[1])):
                     self.last_frame = time.time()
                     self.rec.write(jpeg)
                     if self.hub is not None:
                         self.hub.publish(jpeg)   # fan out to live HTTP viewers
             else:  # ('loss',)
                 self.deframer.on_loss()
+
+    @staticmethod
+    def _payload(pkt):
+        """Strip the DRW header and return just the JPEG-stream bytes.
+
+        The camera splits each frame into sub-blocks of up to 4 fragments;
+        byte[10] is the fragment index within the sub-block. The FIRST fragment
+        of every sub-block (index 0) carries an extra 0x00 pad byte after the
+        13-byte header, before its payload (for the frame's very first fragment
+        that pad sits right before the SOI). If we don't skip it on every
+        sub-block, that stray 0x00 lands in the middle of the JPEG entropy
+        stream and desyncs it until the next restart marker — a horizontal band.
+        So skip 14 bytes when byte[10] == 0, else 13.
+        """
+        if len(pkt) > HEADER and pkt[10] == 0:
+            return pkt[HEADER + 1:]
+        return pkt[HEADER:]
 
     def on_message(self, message, data):
         if message.get("type") == "send":
@@ -740,6 +773,7 @@ def main():
     ap.add_argument("--mp4", default=None, help="write ONE mp4 here (quick test)")
     ap.add_argument("--fps", type=int, default=10, help="fallback cadence only; real timing comes from frame arrival (wallclock timestamps)")
     ap.add_argument("--h264", action="store_true", help="re-encode to H.264 (smaller, but less robust to packet loss; default copies MJPEG)")
+    ap.add_argument("--keyframe-sec", type=float, default=0.0, help="H.264 keyframe interval in seconds; 0 (default) = all-intra (every frame a keyframe) so a source glitch can't smear forward and segments decode warm from frame 0")
     ap.add_argument("--http-port", type=int, default=0,
                     help="serve a live MJPEG feed on this port (0 = off); view at http://<host>:<port>/ — lets phones watch without opening their own camera session")
     ap.add_argument("--mode", choices=["continuous", "motion"], default="continuous",
