@@ -109,9 +109,22 @@ the LAN:
 http://192.168.4.29:8088/
 ```
 
-- `/` — live view (full-screen `<img>` of the stream).
+- `/` — live view (full-screen `<img>` of the stream, with a battery badge).
 - `/stream` — raw `multipart/x-mixed-replace` MJPEG (works in VLC too).
 - `/snapshot` — latest single JPEG.
+- `/status` — JSON `{battery, status, charging, age_sec}` (battery percent, raw
+  `batstatus`, a charging flag, and seconds since the last reading).
+
+**Battery indicator.** The camera reports battery as an encrypted control-channel
+push (`cmd 715`, `notify_bat` / `batvalue`). We can't read it off the wire (the
+control cipher is unsolved), but the vendor app decrypts it, so `frida_bridge.js`
+hooks the app's `DeviceRepository.handleBatteryReply(did, json)` and forwards the
+plaintext percent to the recorder, which serves it on `/status` and overlays a
+badge on the live page (polled every 10s). The value appears only when the camera
+actually pushes `notify_bat` — it does so on its own cadence (frequently while
+running on battery / as the level changes), so a USB-powered, fully-charged camera
+may report nothing for long stretches; the badge simply stays hidden until a
+reading arrives.
 
 Because viewers watch *our* relayed stream, they don't open their own camera
 P2P session — so the camera's small concurrent-session limit (which causes the

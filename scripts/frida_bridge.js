@@ -38,6 +38,33 @@ function installJava() { Java.perform(function () {
 }); }
 try { installJava(); } catch (e) { setTimeout(installJava, 1500); }
 
+// Battery tap. The camera reports battery as an encrypted control-channel push
+// (cmd 715, {"pro":"notify_bat","batstatus":..,"batvalue":..}). We can't read it
+// off the wire (control cipher unsolved), but the app decrypts it and hands the
+// plaintext JSON to DeviceRepository.handleBatteryReply(did, json). Hook that and
+// forward the parsed percent to the host, which shows it on the live page.
+// The class loads after app start, so retry until present.
+function installBattery() { Java.perform(function () {
+  try {
+    var DR = Java.use('com.shix.remotedevice.DeviceRepository');
+    DR.handleBatteryReply.overloads.forEach(function (ov) {
+      ov.implementation = function (did, jsonStr) {
+        try {
+          var s = '' + jsonStr;
+          var v = /"batvalue"\s*:\s*(-?\d+)/.exec(s);
+          var st = /"batstatus"\s*:\s*(-?\d+)/.exec(s);
+          send({ t: 'bat',
+                 value: v ? parseInt(v[1], 10) : null,
+                 status: st ? parseInt(st[1], 10) : null });
+        } catch (e) {}
+        return ov.apply(this, arguments);
+      };
+    });
+    console.log('[*] battery tap installed');
+  } catch (e) { setTimeout(installBattery, 2000); }
+}); }
+try { installBattery(); } catch (e) { setTimeout(installBattery, 2000); }
+
 // The DRW header carries a 2-byte sequence number (bytes 1..2, big-endian) that
 // is shared across the control channel (0) and the video channel (1) — a single
 // monotonic counter per inbound stream. (The ack channel 8 has its own separate
