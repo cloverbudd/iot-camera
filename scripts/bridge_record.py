@@ -30,7 +30,7 @@ ffd8..ffd9 and drop any frame that spans a genuine loss or lost its own EOI
 (Deframer). This recovers the reordered frames; only true-loss frames are
 dropped (~2%). Strip the 13-byte DRW header per packet. See docs/protocol.md.
 """
-import argparse, glob, io, os, signal, subprocess, sys, threading, time
+import argparse, glob, http.server, io, os, signal, subprocess, sys, threading, time
 from collections import deque
 
 try:
@@ -71,6 +71,104 @@ PLAY_XY = (540, 858)         # play ▶ on the device-list camera thumbnail
 PERM_ACT = "PermissionCheckActivity"   # permission gate (fresh launch)
 LIST_ACT = "NUIMainActivity"           # device list (tap play here)
 LIVE_ACT = "CameraLiveActivity"        # live view (video flowing) — the goal
+
+
+class FrameHub:
+    """Holds the latest live JPEG and notifies waiting HTTP clients.
+
+    The recorder taps ONE camera session; this fans those frames out to any
+    number of browser/phone viewers over HTTP, so viewers never open their own
+    camera session (which is what triggers the camera's "Device occupied"
+    limit). publish() is called from the frida callback thread (fast: store +
+    notify); each client thread blocks in wait_next() until a newer frame.
+    """
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.frame = None
+        self.seq = 0
+
+    def publish(self, jpeg):
+        with self.cond:
+            self.frame = jpeg
+            self.seq += 1
+            self.cond.notify_all()
+
+    def wait_next(self, last_seq, timeout=5.0):
+        with self.cond:
+            if self.seq == last_seq:
+                self.cond.wait(timeout)
+            return self.seq, self.frame
+
+
+_INDEX_HTML = (
+    b"<!doctype html><html><head><meta charset=utf-8>"
+    b"<meta name=viewport content='width=device-width,initial-scale=1'>"
+    b"<title>HK365 live</title>"
+    b"<style>html,body{margin:0;background:#000;height:100%}"
+    b"img{width:100%;height:100%;object-fit:contain;display:block}</style>"
+    b"</head><body><img src='/stream' alt='live'></body></html>"
+)
+
+
+def _make_http_handler(hub):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *a):
+            pass  # keep the journal quiet
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(_INDEX_HTML)))
+                self.end_headers()
+                self.wfile.write(_INDEX_HTML)
+                return
+            if path == "/snapshot":
+                _seq, frame = hub.wait_next(0, timeout=5.0)
+                if not frame:
+                    self.send_error(503, "no frame yet")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(frame)))
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(frame)
+                return
+            if path == "/stream":
+                self.send_response(200)
+                self.send_header("Cache-Control", "no-cache, private")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Content-Type",
+                                 "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                last = 0
+                try:
+                    while True:
+                        last, frame = hub.wait_next(last)
+                        if not frame:
+                            continue
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
+                        self.wfile.write(
+                            ("Content-Length: %d\r\n\r\n" % len(frame)).encode())
+                        self.wfile.write(frame)
+                        self.wfile.write(b"\r\n")
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return  # client went away
+            else:
+                self.send_error(404)
+
+    return Handler
+
+
+def start_http_server(hub, port):
+    httpd = http.server.ThreadingHTTPServer(("0.0.0.0", port), _make_http_handler(hub))
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
 
 
 class Reorderer:
@@ -190,6 +288,7 @@ class Recorder:
     def __init__(self, args):
         self.args = args
         self.ff = None
+        self.ff_cmd = None       # built here, spawned lazily on first frame
         self.n_frames = 0
         self.closed = False
         # Source is already MJPEG. By default we COPY it into the container
@@ -233,10 +332,8 @@ class Recorder:
                 # segment starts self-decodable AND is the requested length
                 seg_opts = ["-force_key_frames",
                             f"expr:gte(t,n_forced*{args.segment_time})"] + seg_opts
-            self.ff = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, *tmode,
-                 *seg_opts, pattern],
-                stdin=subprocess.PIPE)
+            self.ff_cmd = ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc,
+                           *tmode, *seg_opts, pattern]
             # Show the RESOLVED absolute dir — a half-escaped UNC path (e.g.
             # a single-backslash "\host\share" from a shell that ate the other
             # backslash) silently resolves to a local drive-relative dir, not
@@ -245,19 +342,29 @@ class Recorder:
                   f"({'h264' if args.h264 else 'mjpeg copy'}) -> "
                   f"{os.path.abspath(args.out_dir)}")
         elif args.mp4:
-            self.ff = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, *tmode, args.mp4],
-                stdin=subprocess.PIPE)
+            self.ff_cmd = ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc,
+                           *tmode, args.mp4]
             print(f"[*] recording single MP4 -> {args.mp4}")
         else:
             os.makedirs(args.out_dir, exist_ok=True)
             print(f"[*] writing JPEG frames -> {args.out_dir}/")
 
+    def _spawn(self):
+        self.ff = subprocess.Popen(self.ff_cmd, stdin=subprocess.PIPE)
+
     def write(self, jpeg: bytes):
         if self.closed:
             return
         self.n_frames += 1
-        if self.ff:
+        if self.ff_cmd:
+            # Spawn ffmpeg lazily on the first real frame, and RESPAWN if it has
+            # died. This is what keeps a camera outage calm: with no frames,
+            # ffmpeg is never running, so it can't error out with "Output file
+            # does not contain any stream" and take the process down with it.
+            # When the camera returns, the next frame starts a fresh ffmpeg
+            # (new timestamped segment).
+            if self.ff is None or self.ff.poll() is not None:
+                self._spawn()
             try:
                 self.ff.stdin.write(jpeg)
             except (BrokenPipeError, OSError, ValueError):
@@ -439,6 +546,7 @@ class Bridge:
         self.deframer = Deframer()
         self.last_frame = 0.0
         self.pkts = 0
+        self.hub = None          # optional FrameHub for the live HTTP feed
 
     def _target(self):
         # -s <serial> for a networked device (e.g. redroid 192.168.4.200:5555),
@@ -509,6 +617,8 @@ class Bridge:
                 for jpeg in self.deframer.on_data(ev[1][HEADER:]):
                     self.last_frame = time.time()
                     self.rec.write(jpeg)
+                    if self.hub is not None:
+                        self.hub.publish(jpeg)   # fan out to live HTTP viewers
             else:  # ('loss',)
                 self.deframer.on_loss()
 
@@ -630,6 +740,8 @@ def main():
     ap.add_argument("--mp4", default=None, help="write ONE mp4 here (quick test)")
     ap.add_argument("--fps", type=int, default=10, help="fallback cadence only; real timing comes from frame arrival (wallclock timestamps)")
     ap.add_argument("--h264", action="store_true", help="re-encode to H.264 (smaller, but less robust to packet loss; default copies MJPEG)")
+    ap.add_argument("--http-port", type=int, default=0,
+                    help="serve a live MJPEG feed on this port (0 = off); view at http://<host>:<port>/ — lets phones watch without opening their own camera session")
     ap.add_argument("--mode", choices=["continuous", "motion"], default="continuous",
                     help="continuous = 24/7 segmented recording (default); motion = record one clip per motion event (pre/post-roll)")
     ap.add_argument("--motion-threshold", type=int, default=25, help="motion: per-pixel gray delta that counts as 'changed' (0-255; higher = less sensitive)")
@@ -661,6 +773,15 @@ def main():
 
     recorder = MotionRecorder(args) if args.mode == "motion" else Recorder(args)
     bridge = Bridge(args, recorder)
+    if args.http_port:
+        bridge.hub = FrameHub()
+        try:
+            start_http_server(bridge.hub, args.http_port)
+            print(f"[*] live MJPEG feed on http://0.0.0.0:{args.http_port}/ "
+                  f"(stream: /stream, snapshot: /snapshot)")
+        except OSError as e:
+            print(f"[!] could not start HTTP feed on :{args.http_port}: {e}")
+            bridge.hub = None
     if args.retention_days and (args.segment_time or args.mode == "motion"):
         prune_old_segments(args.out_dir, args.retention_days)
         print(f"[*] retention: keeping ~{args.retention_days} days "
@@ -698,7 +819,10 @@ def main():
     finally:
         recorder.close()
         print(f"=== DONE === video pkts={bridge.pkts}  frames written={recorder.n_frames}")
-    sys.exit(0 if recorder.n_frames > 0 else 1)
+    # In --forever mode a session with no frames just means the camera was
+    # offline — not a failure. Exit 0 so systemd doesn't flag FAILURE (and trip
+    # the start-limit) on every reconnect attempt during an outage.
+    sys.exit(0 if (args.forever or recorder.n_frames > 0) else 1)
 
 
 if __name__ == "__main__":

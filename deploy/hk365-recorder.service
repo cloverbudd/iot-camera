@@ -1,7 +1,11 @@
 [Unit]
 Description=HK365 NAS recorder (attach to app, tap video, mux to Pi NAS)
 After=hk365-keepalive.service remote-fs.target
-Requires=hk365-keepalive.service
+# Wants (not Requires): the recorder's own loop tolerates the app being
+# momentarily gone, so keepalive flapping during a camera outage (every stall
+# force-stops the app, which restarts keepalive) must NOT cascade-restart the
+# recorder. It waits and reconnects on its own instead.
+Wants=hk365-keepalive.service
 RequiresMountsFor=/mnt/hk365nas
 
 [Service]
@@ -15,7 +19,7 @@ EnvironmentFile=-/etc/hk365-recorder.conf
 KillMode=mixed
 TimeoutStopSec=30
 ExecStartPre=/bin/sleep 8
-ExecStart=/usr/bin/python3 -u /home/deddy/bridge_record.py --adb /usr/bin/adb --frida-dev 192.168.4.200:5555 --adb-serial 192.168.4.200:5555 --attach --enter-xy 360,1064 --play-xy 360,668 --forever --segment-time 600 --retention-days 7 --out-dir /mnt/hk365nas/hk365cam --h264 --mode ${REC_MODE} $REC_MOTION_ARGS
+ExecStart=/usr/bin/python3 -u /home/deddy/bridge_record.py --adb /usr/bin/adb --frida-dev 192.168.4.200:5555 --adb-serial 192.168.4.200:5555 --attach --enter-xy 360,1064 --play-xy 360,668 --forever --segment-time 600 --retention-days 7 --out-dir /mnt/hk365nas/hk365cam --h264 --http-port 8088 --mode ${REC_MODE} $REC_MOTION_ARGS
 Restart=always
 RestartSec=10
 
