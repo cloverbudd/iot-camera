@@ -1,7 +1,11 @@
 [Unit]
 Description=HK365 NAS recorder (attach to app, tap video, mux to Pi NAS)
 After=hk365-keepalive.service remote-fs.target
-Requires=hk365-keepalive.service
+# Wants (not Requires): the recorder's own loop tolerates the app being
+# momentarily gone, so keepalive flapping during a camera outage (every stall
+# force-stops the app, which restarts keepalive) must NOT cascade-restart the
+# recorder. It waits and reconnects on its own instead.
+Wants=hk365-keepalive.service
 RequiresMountsFor=/mnt/hk365nas
 
 [Service]

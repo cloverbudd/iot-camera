@@ -190,6 +190,7 @@ class Recorder:
     def __init__(self, args):
         self.args = args
         self.ff = None
+        self.ff_cmd = None       # built here, spawned lazily on first frame
         self.n_frames = 0
         self.closed = False
         # Source is already MJPEG. By default we COPY it into the container
@@ -233,10 +234,8 @@ class Recorder:
                 # segment starts self-decodable AND is the requested length
                 seg_opts = ["-force_key_frames",
                             f"expr:gte(t,n_forced*{args.segment_time})"] + seg_opts
-            self.ff = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, *tmode,
-                 *seg_opts, pattern],
-                stdin=subprocess.PIPE)
+            self.ff_cmd = ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc,
+                           *tmode, *seg_opts, pattern]
             # Show the RESOLVED absolute dir — a half-escaped UNC path (e.g.
             # a single-backslash "\host\share" from a shell that ate the other
             # backslash) silently resolves to a local drive-relative dir, not
@@ -245,19 +244,29 @@ class Recorder:
                   f"({'h264' if args.h264 else 'mjpeg copy'}) -> "
                   f"{os.path.abspath(args.out_dir)}")
         elif args.mp4:
-            self.ff = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, *tmode, args.mp4],
-                stdin=subprocess.PIPE)
+            self.ff_cmd = ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc,
+                           *tmode, args.mp4]
             print(f"[*] recording single MP4 -> {args.mp4}")
         else:
             os.makedirs(args.out_dir, exist_ok=True)
             print(f"[*] writing JPEG frames -> {args.out_dir}/")
 
+    def _spawn(self):
+        self.ff = subprocess.Popen(self.ff_cmd, stdin=subprocess.PIPE)
+
     def write(self, jpeg: bytes):
         if self.closed:
             return
         self.n_frames += 1
-        if self.ff:
+        if self.ff_cmd:
+            # Spawn ffmpeg lazily on the first real frame, and RESPAWN if it has
+            # died. This is what keeps a camera outage calm: with no frames,
+            # ffmpeg is never running, so it can't error out with "Output file
+            # does not contain any stream" and take the process down with it.
+            # When the camera returns, the next frame starts a fresh ffmpeg
+            # (new timestamped segment).
+            if self.ff is None or self.ff.poll() is not None:
+                self._spawn()
             try:
                 self.ff.stdin.write(jpeg)
             except (BrokenPipeError, OSError, ValueError):
@@ -698,7 +707,10 @@ def main():
     finally:
         recorder.close()
         print(f"=== DONE === video pkts={bridge.pkts}  frames written={recorder.n_frames}")
-    sys.exit(0 if recorder.n_frames > 0 else 1)
+    # In --forever mode a session with no frames just means the camera was
+    # offline — not a failure. Exit 0 so systemd doesn't flag FAILURE (and trip
+    # the start-limit) on every reconnect attempt during an outage.
+    sys.exit(0 if (args.forever or recorder.n_frames > 0) else 1)
 
 
 if __name__ == "__main__":
