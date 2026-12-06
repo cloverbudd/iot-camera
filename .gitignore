@@ -1,0 +1,17 @@
+# frida capture outputs — contain live session-key material and plaintext
+# command buffers (may include the device password). Never commit.
+/capture.log
+/validate.log
+/session.log
+/vidprobe.log
+*.capture.log
+
+# bridge recording outputs — camera footage, not for the repo
+# (scoped so docs/images/*.jpg stays tracked)
+/out_frames/
+/*.mp4
+/frame_*.jpg
+
+# python bytecode
+__pycache__/
+*.pyc

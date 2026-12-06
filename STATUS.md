@@ -1,6 +1,46 @@
 # STATUS — resume here
 
-## The one blocker
+## ✅ RESOLVED 2026-12-05 — the blocker is solved (live key captured + validated)
+
+The session key was captured and **validated** on a rooted Pixel 3a by live-
+hooking the real app with frida. The long-standing hypothesis was correct
+**byte-for-byte**: the key `e_init` receives at `hl_p2p_init` time is a decoy;
+the real session key is re-supplied to `e_init` during each live
+`hl_p2p_write`, and it is session-specific (rotates every session).
+
+How it was done (full recipe + tooling in `scripts/`, see `scripts/README.md`):
+
+- **Rooted Pixel 3a** (arm64, Magisk) + **frida 16.7.19** (NOT 17 — 17 drops the
+  `Java` bridge needed to defeat the app's anti-frida self-exit). frida-server
+  runs under a renamed binary (`/data/local/tmp/fsx`) to dodge name detection.
+- The app (`HK365 5.0.0`, Pangle-armor packed) calls `System.exit(0)` + native
+  `exit/_exit/abort` ~2s after launch when it detects instrumentation. A
+  **keepalive** (`scripts/frida_capture.js` / `frida_validate.js`) neutralizes
+  all of those so the app survives and reaches a live session.
+- `scripts/frida_capture.js` hooks `e_init(ctx,key16,table16)` and tags each
+  call `@init` vs `@WRITE` by whether it's inside a `hl_p2p_write`. The `@WRITE`
+  key differs from the `@init` key — that was the missing runtime input.
+- `scripts/frida_validate.js` then **validated** it: it dumps `e_c_e_b`'s real
+  buffers. `e_c_e_b(ctx, buf, len, …)` encrypts `buf` **in place** — readable
+  control JSON goes IN, the exact wire ciphertext comes OUT, using the key held
+  in `ctx` (ctx's first 16 bytes == the `@WRITE` key). Captured four live
+  commands (`check_user` 100, `set_datetime` 126, `get_parms` 101,
+  `get_attribute` 103), all under one session key + the stable table
+  `"06E0828810773EB0"`. This is direct proof the `@WRITE` key is the operative
+  cipher key — no reimplementation or guessing involved.
+
+The key VALUE is session-specific (rotates), so it is not stored in the repo;
+reproduce it live with `scripts/frida_capture.js`. Frame-format correction from
+this capture is folded into `docs/protocol.md`.
+
+**Remaining work is now just engineering, not a blocker:** to drive the camera
+from a PC you either (a) capture the live `@WRITE` key per session via frida and
+feed it to `e_c_e_b`, or (b) finish reversing how `hl_p2p_write` derives the
+`@WRITE` key from the `@init` state + handshake so no live hook is needed.
+
+---
+
+## The one blocker (historical — see RESOLVED section above)
 
 The control-channel JSON commands (`check_user`, `get_parms`, `stream`,
 etc.) are encrypted with a cipher whose **session key is generated at
@@ -15,7 +55,7 @@ We extracted a key/table via `gdb`, breaking at `e_init` while calling
 decrypt real captured ciphertext. The most likely explanation: the real
 session key depends on additional entropy from the actual P2P
 handshake/punch exchange with the camera, which our standalone native
-calls never performed.
+calls never performed. **(Confirmed exactly right — resolved above.)**
 
 ## UPDATE 2026-11-07: UART confirmed working — full findings in docs/uart-findings.md
 
@@ -68,7 +108,13 @@ not expected to contain the session key either).
 Record whatever appears (minus any credential it reveals — see the
 redaction note in `docs/protocol.md`).
 
-## The other next step: root the phone
+## The other next step: root the phone ✅ DONE — this is what resolved the blocker
+
+**This path succeeded** — see the RESOLVED section at the top. We used a rooted
+Pixel 3a + frida (not gdbserver) and hooked `e_init` live during a real
+`hl_p2p_write`, exactly as step 2–5 below describe. The key it receives at
+write time differs from init time and decrypts/produces real traffic. Original
+plan kept below for reference.
 
 If UART access doesn't pan out, or alongside it: **root the phone** (or
 get a rooted/debuggable test device with the same app), then:
@@ -93,18 +139,19 @@ If that key matches, the control channel is solved and the rest (sending
 our own commands, requesting the video stream) is just replaying the
 already-fully-understood wire framing in `docs/protocol.md`.
 
-## Secondary unresolved thing (same root cause, probably)
+## Secondary unresolved thing ✅ SOLVED 2026-12-05 (live socket capture)
 
-The LAN handshake (client sends a self-generated session token to the
-camera's current UDP port) gets no reply even when the port was *just*
-learned fresh from the cloud relay and the token is freshly generated.
-This may resolve itself once (or alongside) the real key/handshake timing
-is observed live on the rooted phone — the real app may be doing an
-additional step (e.g. registering the token via the `0x2c` relay packet
-with fields we haven't matched) that's easier to see by watching the real
-app than by guessing byte layouts. Capture one more full session, this
-time on a rooted phone, with simultaneous PCAPdroid + a BTSnoop pairing
-capture + the gdb session above, all started together.
+**Resolved.** The LAN handshake failed before because we had the direction
+backwards: we sent a *self-generated* token to the camera and waited. In the
+real app the **camera initiates** — it sends the first `0x11` punch carrying
+its own token, and the client just **echoes** it (camera token + client token +
+client device-id `22ff3401`). A standalone client can't invent the token; it
+must announce itself (broadcast `0x02`/`0x22` + relay `0x28`/`0x2c`) and then
+**listen** for the camera's punch. Captured live on the rooted phone with
+`scripts/frida_session.js` (two consistent sessions). Full annotated sequence:
+`docs/protocol.md` → "Session establishment — SOLVED". This was the one long
+pole for NAS recording; next step is M2 in `docs/nas-bridge-plan.md` (replay the
+handshake from a PC).
 
 ## What NOT to re-try (already exhausted, won't help)
 

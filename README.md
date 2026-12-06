@@ -23,6 +23,9 @@ If you're picking this back up: read `STATUS.md` first, then
   required.
 - **Video channel is cleartext MJPEG** — no cipher needed at all once a
   session is open.
+- **Control-channel cipher is solved** — the live HLP2P session key is
+  captured and validated via frida on a rooted phone
+  (`scripts/frida_capture.js` / `frida_validate.js`; see `STATUS.md`).
 - **The `0x2c` cloud-registration packet's cipher is fully solved and
   validated** (`scripts/pppp_crypto.py`) — this is the one part of the
   documented public "PPPP" protocol family's blanket cipher that we proved
@@ -39,9 +42,15 @@ If you're picking this back up: read `STATUS.md` first, then
   not match the key actually used when a real session sends a real
   command. Resolving this needs the real phone app, live, mid-command —
   see `STATUS.md`.
-- The exact LAN handshake acceptance rule (why a freshly-generated session
-  token sent straight to the camera gets no reply) is also unresolved,
-  likely for a related reason.
+- ~~The LAN handshake acceptance rule~~ **SOLVED 2026-12-05** by live
+  socket capture: the handshake is *camera-initiated* (the camera punches
+  first with its token, the client echoes) — we previously had the
+  direction backwards. See `docs/protocol.md` → "Session establishment".
+
+The camera exposes **no RTSP/ONVIF/HTTP** (port-scan confirmed), so NAS
+recording needs our own PPPP→media bridge. With the cipher and the
+handshake both solved, what's left is replay + plumbing — see
+[`docs/nas-bridge-plan.md`](docs/nas-bridge-plan.md).
 
 ## Repo layout
 
@@ -53,8 +62,12 @@ docs/
                        cloud relay, handshake, cipher analysis)
   investigation-log.md — chronological findings, every dead end and why,
                        so nobody repeats them
+  nas-bridge-plan.md   — the end-goal recorder: architecture, stage status,
+                       and milestones (handshake is the one long pole)
 scripts/
   cloud_query.py     — query the cloud relay for the camera's live port
+  frida_bridge.js    — phone-tethered NAS bridge: taps inbound cleartext MJPEG
+  bridge_record.py   — host side: reassembles JPEG frames -> files or MP4 (ffmpeg)
   pppp_crypto.py     — the validated PPPP "blanket cipher" (decrypt/encrypt)
   decrypt_oracle.c   — call the REAL vendor .so's cipher function directly
                         (dlopen-on-Linux oracle), bypassing reimplementation risk

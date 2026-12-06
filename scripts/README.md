@@ -58,3 +58,51 @@ chase the REAL blocker (the `e_init`/`e_c_e_b` session key — see
 better: attach `gdb` to the running oracle process and single-step the
 real call live (this is how the key-structure facts in `docs/protocol.md`
 were originally obtained).
+
+## frida live-hook tooling (this is what resolved the blocker — see `STATUS.md`)
+
+Live-hooks the real app on a **rooted phone** to capture the session key
+`e_init` receives during a real `hl_p2p_write`, and to prove `e_c_e_b`'s
+plaintext↔ciphertext transform. Requires `com.shix.hk365` installed on a
+rooted arm64 device.
+
+**Environment (critical):**
+- Host: `pip install frida==16.7.19 frida-tools==13.7.1`. **NOT frida 17** —
+  v17 removed the built-in `Java` bridge, so raw scripts can't hook
+  `System.exit` and the app's anti-frida self-exit can't be defeated.
+- Device: matching `frida-server` 16.7.19 arm64, pushed and run under a
+  **non-"frida" name** (e.g. `/data/local/tmp/fsx`) to dodge name-based
+  detection. Magisk must grant the ADB shell root (Superuser tab → "+").
+
+### `run_hook.py`
+Python driver. Spawns (default) or `--attach`es `com.shix.hk365`, loads a
+frida script, streams its output for `--seconds`, writes to `--out`.
+```sh
+python scripts/run_hook.py --script scripts/frida_capture.js --seconds 90 --out capture.log
+```
+Note: it calls `script.set_log_handler(...)` — on frida 16 `console.log` is
+NOT delivered via `on('message')`, so without this the logs come back empty.
+
+### `frida_keepalive.js`
+Standalone anti-anti-frida shim: neutralizes native `exit`/`_exit`/`abort`
+and Java `System.exit`/`Runtime.exit`/`halt`/`Process.killProcess`. The app
+(Pangle-armor packed) self-exits ~2s after launch under instrumentation;
+this keeps it alive. Folded into the two capture scripts below.
+
+### `frida_capture.js` — capture the live key
+Keepalive + hooks `e_init(ctx,key16,table16)` / `e_c_e_b` / `hl_p2p_write` in
+`libapTrans_jni.so`. Tags each `e_init` call `@init` vs `@WRITE`. The `@WRITE`
+key is the real session key (differs from `@init`; rotates per session).
+Symbols (exported in `.dynsym`): `e_init@0x596b8`, `e_c_e_b@0x597d4`,
+`hl_p2p_write@0x4f620`, `hl_encrypt@0x509b0`, `hl_p2p_init@0x4a934`.
+
+### `frida_validate.js` — prove the key is operative
+Keepalive + dumps `e_c_e_b`'s real pointer args on entry and exit during live
+writes (no reliance on frame magic). Shows the plaintext control JSON going IN
+and the wire ciphertext coming OUT of the same buffer, under the captured
+`@WRITE` key — direct proof the key is the one actually used.
+
+### `frida_recon.js` / `frida_hl_hook.js`
+Earlier helpers: `frida_recon.js` enumerates modules/exports and hooks
+`dlopen`/`System.loadLibrary`; `frida_hl_hook.js` was the first-cut hook
+(superseded by `frida_capture.js`).
