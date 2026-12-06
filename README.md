@@ -52,6 +52,48 @@ recording needs our own PPPP→media bridge. With the cipher and the
 handshake both solved, what's left is replay + plumbing — see
 [`docs/nas-bridge-plan.md`](docs/nas-bridge-plan.md).
 
+## 24/7 NAS recording (running on the Rock 5A)
+
+The recorder runs headless on the Rock 5A appliance (`192.168.4.29`) as the
+`hk365-recorder` systemd service: it attaches (frida) to the keepalive-held
+vendor app, taps the cleartext MJPEG, and writes **H.264** to the Pi NAS
+(`//192.168.4.96/harddisk/hk365cam`). It auto-recovers across stalls and
+reboots. Deploy files live in [`deploy/`](deploy/).
+
+### Two recording modes — switch with `hk365-mode`
+
+- **`continuous`** (default) — 24/7 recording in timestamped H.264 segments.
+- **`motion`** — records one clip per motion event (`cam_*_motion.mp4`) with
+  pre-roll (footage from *before* the trigger) and post-roll.
+
+Switch modes on the Rock 5A (from Windows, over SSH):
+
+```powershell
+ssh deddy@192.168.4.29 "sudo hk365-mode status"
+ssh deddy@192.168.4.29 "sudo hk365-mode motion"
+ssh deddy@192.168.4.29 "sudo hk365-mode continuous"
+```
+
+(Or run `sudo hk365-mode {motion|continuous|status}` directly on the device.)
+
+`hk365-mode` edits `/etc/hk365-recorder.conf` and restarts the service. That
+config file also holds the tuning knobs:
+
+- `REC_MODE` — `continuous` or `motion` (what `hk365-mode` flips).
+- `REC_MOTION_ARGS` — motion-mode tuning: `--motion-preroll`/`--motion-postroll`
+  (seconds), `--motion-threshold` (per-pixel sensitivity), `--motion-area`
+  (fraction of pixels that must change to trigger).
+
+The continuous **segment length** is the `--segment-time` value (seconds) in
+the service unit `deploy/hk365-recorder.service` (`ExecStart`). After editing
+the unit: `sudo systemctl daemon-reload && sudo systemctl restart hk365-recorder`.
+
+### Viewing recordings from a phone
+
+MX Player (or VLC) over SMB: host = bare IP `192.168.4.96` (no `//` prefix),
+leave the shared-folder/path field **blank**, then browse into
+`harddisk/hk365cam`.
+
 ## Repo layout
 
 ```
@@ -67,7 +109,8 @@ docs/
 scripts/
   cloud_query.py     — query the cloud relay for the camera's live port
   frida_bridge.js    — phone-tethered NAS bridge: taps inbound cleartext MJPEG
-  bridge_record.py   — host side: reassembles JPEG frames -> files or MP4 (ffmpeg)
+  bridge_record.py   — host side: reassembles JPEG frames -> files or MP4 (ffmpeg);
+                        --mode continuous (24/7 segments) or motion (per-event clips)
   pppp_crypto.py     — the validated PPPP "blanket cipher" (decrypt/encrypt)
   decrypt_oracle.c   — call the REAL vendor .so's cipher function directly
                         (dlopen-on-Linux oracle), bypassing reimplementation risk
@@ -75,6 +118,10 @@ scripts/
   liblog_stub.c      — Android liblog.so stub for the oracle
   patch_so.py        — strips Android ELF version requirements so the vendor
                         .so loads under glibc
+deploy/
+  hk365-recorder.service — systemd unit for the 24/7 recorder
+  hk365-recorder.conf    — mode + motion tuning (EnvironmentFile)
+  hk365-mode             — CLI to switch continuous <-> motion
 ```
 
 ## Credentials / privacy note

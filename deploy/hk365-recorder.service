@@ -1,0 +1,23 @@
+[Unit]
+Description=HK365 NAS recorder (attach to app, tap video, mux to Pi NAS)
+After=hk365-keepalive.service remote-fs.target
+Requires=hk365-keepalive.service
+RequiresMountsFor=/mnt/hk365nas
+
+[Service]
+Type=simple
+# Default mode; /etc/hk365-recorder.conf overrides (and adds REC_MOTION_ARGS).
+Environment=REC_MODE=continuous
+EnvironmentFile=-/etc/hk365-recorder.conf
+# SIGTERM the main python only (not the ffmpeg child): the recorder catches it
+# and closes ffmpeg's stdin so the current segment/clip is finalized (trailer
+# written, committed to the NAS) before exit. Give it time to flush.
+KillMode=mixed
+TimeoutStopSec=30
+ExecStartPre=/bin/sleep 8
+ExecStart=/usr/bin/python3 -u /home/deddy/bridge_record.py --adb /usr/bin/adb --frida-dev 192.168.4.200:5555 --adb-serial 192.168.4.200:5555 --attach --enter-xy 360,1064 --play-xy 360,668 --forever --segment-time 60 --retention-days 7 --out-dir /mnt/hk365nas/hk365cam --h264 --mode ${REC_MODE} $REC_MOTION_ARGS
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

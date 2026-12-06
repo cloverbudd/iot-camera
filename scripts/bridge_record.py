@@ -30,7 +30,8 @@ ffd8..ffd9 and drop any frame that spans a genuine loss or lost its own EOI
 (Deframer). This recovers the reordered frames; only true-loss frames are
 dropped (~2%). Strip the 13-byte DRW header per packet. See docs/protocol.md.
 """
-import argparse, glob, os, subprocess, sys, threading, time
+import argparse, glob, io, os, signal, subprocess, sys, threading, time
+from collections import deque
 
 try:
     import frida
@@ -275,6 +276,161 @@ class Recorder:
                 self.ff.kill()
 
 
+def _make_gray_decoder(width, height):
+    """Return (decode(jpeg_bytes)->2D uint8 gray array | None, numpy_module).
+
+    Prefers OpenCV (fast C decode), falls back to Pillow. Both only needed in
+    --mode motion; continuous recording imports neither.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        def dec(buf):
+            arr = np.frombuffer(buf, np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return None
+            return cv2.resize(img, (width, height), interpolation=cv2.INTER_AREA)
+
+        return dec, np
+    except ImportError:
+        pass
+    try:
+        from PIL import Image
+        import numpy as np
+
+        def dec(buf):
+            try:
+                im = Image.open(io.BytesIO(buf)).convert("L").resize((width, height))
+            except Exception:
+                return None
+            return np.asarray(im)
+
+        return dec, np
+    except ImportError:
+        sys.exit("motion mode needs numpy + (opencv-python-headless OR Pillow): "
+                 "pip3 install numpy pillow")
+
+
+class MotionGate:
+    """Frame-difference motion detector over downscaled grayscale frames.
+
+    Each frame is decoded, shrunk (default 160x120) and compared to the
+    previous one; pixels whose |delta| exceeds `threshold` are 'changed'. If
+    the changed fraction of the frame is >= `area`, it's motion. Downscaling
+    both speeds this up and suppresses sensor noise / the tiny OSD timestamp
+    (too few pixels to cross `area`). `prev` updates every frame, so slow
+    global drift (gradual lighting, IR day/night fade) does not trigger.
+    """
+    def __init__(self, decode, np, threshold=25, area=0.02):
+        self.decode = decode
+        self.np = np
+        self.threshold = threshold
+        self.area = area
+        self.prev = None
+
+    def is_motion(self, jpeg: bytes) -> bool:
+        g = self.decode(jpeg)
+        if g is None:
+            return False
+        if self.prev is None or self.prev.shape != g.shape:
+            self.prev = g
+            return False
+        d = self.np.abs(g.astype(self.np.int16) - self.prev.astype(self.np.int16))
+        self.prev = g
+        changed = int((d > self.threshold).sum())
+        return (changed / g.size) >= self.area
+
+
+class MotionRecorder:
+    """Motion-gated sink: writes one MP4 clip per motion event, with pre-roll
+    (frames from just BEFORE the trigger) and post-roll (keep rolling a few
+    seconds after motion stops so brief pauses don't split one event).
+
+    Same interface as Recorder (.write(jpeg) / .close()), so Bridge is unaware
+    of the mode. Each clip is an independent H.264 re-encode fed at a fixed
+    input framerate (not wallclock): the pre-roll is flushed in a burst at clip
+    start, so wallclock timestamps would collapse to one PTS — a constant input
+    rate gives correct sequential timing instead. NOTE: because each clip
+    restarts ffmpeg's mjpeg decoder cold, this camera's frames render green for
+    ~1-2s at the very start (same context quirk as continuous mode); the
+    pre-roll buffer absorbs it, so size --motion-preroll a bit longer than the
+    lead-in you actually want to keep.
+    """
+    def __init__(self, args):
+        self.args = args
+        decode, np = _make_gray_decoder(args.motion_w, args.motion_h)
+        self.gate = MotionGate(decode, np, args.motion_threshold, args.motion_area)
+        self.preroll = deque()        # (ts, jpeg) within the last preroll seconds
+        self.ff = None
+        self.clip_path = None
+        self.rec_until = 0.0
+        self.n_frames = 0             # frames seen (supervisor uses this)
+        self.n_clips = 0
+        self.closed = False
+        os.makedirs(args.out_dir, exist_ok=True)
+        print(f"[*] MOTION mode -> {os.path.abspath(args.out_dir)} "
+              f"(preroll {args.motion_preroll:g}s, postroll {args.motion_postroll:g}s, "
+              f"thr {args.motion_threshold}, area {args.motion_area:g})")
+
+    def _raw_write(self, jpeg):
+        if self.ff:
+            try:
+                self.ff.stdin.write(jpeg)
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+    def _open_clip(self, now):
+        name = time.strftime("cam_%Y%m%d_%H%M%S_motion.mp4", time.localtime(now))
+        self.clip_path = os.path.join(self.args.out_dir, name)
+        in_args = ["-f", "image2pipe", "-framerate", str(self.args.fps),
+                   "-c:v", "mjpeg", "-i", "-"]
+        venc = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-crf", "23"]
+        self.ff = subprocess.Popen(
+            ["ffmpeg", "-loglevel", "error", "-y", *in_args, *venc, self.clip_path],
+            stdin=subprocess.PIPE)
+        self.n_clips += 1
+        print(f"[*] motion START -> {name}")
+        for _ts, jp in self.preroll:   # pre-roll (includes the triggering frame)
+            self._raw_write(jp)
+
+    def _close_clip(self):
+        if self.ff:
+            try:
+                self.ff.stdin.close(); self.ff.wait(timeout=20)
+            except Exception:
+                self.ff.kill()
+            print(f"[*] motion STOP  -> {os.path.basename(self.clip_path)}")
+        self.ff = None
+        self.clip_path = None
+
+    def write(self, jpeg: bytes):
+        if self.closed:
+            return
+        self.n_frames += 1
+        now = time.time()
+        self.preroll.append((now, jpeg))
+        cutoff = now - self.args.motion_preroll
+        while self.preroll and self.preroll[0][0] < cutoff:
+            self.preroll.popleft()
+        moving = self.gate.is_motion(jpeg)
+        if moving:
+            self.rec_until = now + self.args.motion_postroll
+            if self.ff is None:
+                self._open_clip(now)    # flushes pre-roll (incl. this frame)
+                return
+        if self.ff is not None:
+            if moving or now <= self.rec_until:
+                self._raw_write(jpeg)   # active motion or within post-roll
+            else:
+                self._close_clip()
+
+    def close(self):
+        self.closed = True
+        self._close_clip()
+
+
 class Bridge:
     def __init__(self, args, recorder):
         self.args = args
@@ -474,6 +630,14 @@ def main():
     ap.add_argument("--mp4", default=None, help="write ONE mp4 here (quick test)")
     ap.add_argument("--fps", type=int, default=10, help="fallback cadence only; real timing comes from frame arrival (wallclock timestamps)")
     ap.add_argument("--h264", action="store_true", help="re-encode to H.264 (smaller, but less robust to packet loss; default copies MJPEG)")
+    ap.add_argument("--mode", choices=["continuous", "motion"], default="continuous",
+                    help="continuous = 24/7 segmented recording (default); motion = record one clip per motion event (pre/post-roll)")
+    ap.add_argument("--motion-threshold", type=int, default=25, help="motion: per-pixel gray delta that counts as 'changed' (0-255; higher = less sensitive)")
+    ap.add_argument("--motion-area", type=float, default=0.02, help="motion: fraction of changed pixels needed to trigger (0-1; higher = less sensitive)")
+    ap.add_argument("--motion-preroll", type=float, default=4.0, help="motion: seconds of footage kept from BEFORE the trigger")
+    ap.add_argument("--motion-postroll", type=float, default=6.0, help="motion: seconds to keep recording AFTER motion stops")
+    ap.add_argument("--motion-w", type=int, default=160, help="motion: detector downscale width")
+    ap.add_argument("--motion-h", type=int, default=120, help="motion: detector downscale height")
     ap.add_argument("--retention-days", type=int, default=0, help="rolling retention: delete segments older than N days (0 = keep all). ~13.5 GB/day MJPEG, so 7d ~= 95 GB")
     ap.add_argument("--stall-timeout", type=float, default=8.0, help="seconds without a frame before re-driving live view")
     ap.add_argument("--adb", default=default_adb)
@@ -495,13 +659,22 @@ def main():
     except Exception:
         pass
 
-    recorder = Recorder(args)
+    recorder = MotionRecorder(args) if args.mode == "motion" else Recorder(args)
     bridge = Bridge(args, recorder)
-    if args.retention_days and args.segment_time:
+    if args.retention_days and (args.segment_time or args.mode == "motion"):
         prune_old_segments(args.out_dir, args.retention_days)
         print(f"[*] retention: keeping ~{args.retention_days} days "
               f"(~{13.5 * args.retention_days:.0f} GB of MJPEG) in {args.out_dir}")
     deadline = (time.time() + args.seconds) if args.seconds else 0
+
+    # systemd sends SIGTERM on stop/restart. Turn it into KeyboardInterrupt so
+    # the shutdown path below runs recorder.close() — flushing ffmpeg's stdin
+    # and writing the MP4 trailer. Without this, a restart SIGKILLs ffmpeg
+    # mid-write: continuous segments lose their trailer ("Immediate exit
+    # requested") and an in-progress motion clip is lost entirely (never
+    # committed to the NAS).
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+
     print("[*] supervisor starting." + (" (24/7 mode — Ctrl-C to stop)" if args.forever else ""))
     try:
         while True:
