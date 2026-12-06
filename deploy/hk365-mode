@@ -1,0 +1,19 @@
+#!/bin/bash
+# Switch the HK365 recorder between 24/7 and motion-only recording.
+# Usage: sudo hk365-mode {motion|continuous|status}
+set -e
+CONF=/etc/hk365-recorder.conf
+case "$1" in
+  motion|continuous)
+    sed -i "s/^REC_MODE=.*/REC_MODE=$1/" "$CONF"
+    systemctl restart hk365-recorder
+    echo "recorder mode -> $1 (service restarted)"
+    ;;
+  status)
+    grep '^REC_MODE=' "$CONF"
+    echo -n "service: "; systemctl is-active hk365-recorder
+    ;;
+  *)
+    echo "usage: sudo hk365-mode {motion|continuous|status}"; exit 1
+    ;;
+esac
