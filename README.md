@@ -88,6 +88,25 @@ The continuous **segment length** is the `--segment-time` value (seconds) in
 the service unit `deploy/hk365-recorder.service` (`ExecStart`). After editing
 the unit: `sudo systemctl daemon-reload && sudo systemctl restart hk365-recorder`.
 
+### Live view (no "Device occupied")
+
+The recorder serves a **live MJPEG feed** on port 8088 (`--http-port`), fanned
+out from the single camera session it already holds. Open it in any browser on
+the LAN:
+
+```
+http://192.168.4.29:8088/
+```
+
+- `/` — live view (full-screen `<img>` of the stream).
+- `/stream` — raw `multipart/x-mixed-replace` MJPEG (works in VLC too).
+- `/snapshot` — latest single JPEG.
+
+Because viewers watch *our* relayed stream, they don't open their own camera
+P2P session — so the camera's small concurrent-session limit (which causes the
+vendor app's "Device occupied by another user") is never hit, for any number
+of viewers. The feed is unauthenticated and LAN-only.
+
 ### Viewing recordings from a phone
 
 MX Player (or VLC) over SMB: host = bare IP `192.168.4.96` (no `//` prefix),
