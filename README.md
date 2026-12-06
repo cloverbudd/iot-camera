@@ -88,6 +88,17 @@ The continuous **segment length** is the `--segment-time` value (seconds) in
 the service unit `deploy/hk365-recorder.service` (`ExecStart`). After editing
 the unit: `sudo systemctl daemon-reload && sudo systemctl restart hk365-recorder`.
 
+**All-intra encoding (default).** The recorder re-encodes to H.264 with every
+frame a keyframe (`--keyframe-sec 0`). The camera's wifi link occasionally
+delivers a frame with a corrupt restart interval during poor reception — a thin
+horizontal colored band. With a normal multi-frame GOP, H.264 prediction smears
+that band forward for up to a second; all-intra confines it to the single
+~100ms frame it arrived in (and lets every segment decode warm from frame 0, no
+cold-start green). Cost: ~30–35% larger files. The bands are source glitches,
+not a recorder bug — reconstruction is byte-perfect and clean reception records
+clean; the real cure is better wifi reception. Set `--keyframe-sec N` (seconds)
+to go back to a fixed multi-frame GOP if disk space matters more than flicker.
+
 ### Live view (no "Device occupied")
 
 The recorder serves a **live MJPEG feed** on port 8088 (`--http-port`), fanned
