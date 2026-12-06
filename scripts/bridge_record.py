@@ -30,7 +30,7 @@ ffd8..ffd9 and drop any frame that spans a genuine loss or lost its own EOI
 (Deframer). This recovers the reordered frames; only true-loss frames are
 dropped (~2%). Strip the 13-byte DRW header per packet. See docs/protocol.md.
 """
-import argparse, glob, http.server, io, os, signal, subprocess, sys, threading, time
+import argparse, glob, http.server, io, json, os, signal, subprocess, sys, threading, time
 from collections import deque
 
 try:
@@ -86,12 +86,24 @@ class FrameHub:
         self.cond = threading.Condition()
         self.frame = None
         self.seq = 0
+        # Latest battery reading, tapped from the app's decrypted control-channel
+        # notify_bat (cmd 715). None until the first push arrives.
+        self.battery = None       # percent (int)
+        self.bat_status = None    # raw batstatus field (0 = discharging)
+        self.battery_ts = 0.0     # wallclock of last update
 
     def publish(self, jpeg):
         with self.cond:
             self.frame = jpeg
             self.seq += 1
             self.cond.notify_all()
+
+    def set_battery(self, value, status):
+        with self.cond:
+            if value is not None:
+                self.battery = value
+            self.bat_status = status
+            self.battery_ts = time.time()
 
     def wait_next(self, last_seq, timeout=5.0):
         with self.cond:
@@ -105,8 +117,20 @@ _INDEX_HTML = (
     b"<meta name=viewport content='width=device-width,initial-scale=1'>"
     b"<title>HK365 live</title>"
     b"<style>html,body{margin:0;background:#000;height:100%}"
-    b"img{width:100%;height:100%;object-fit:contain;display:block}</style>"
-    b"</head><body><img src='/stream' alt='live'></body></html>"
+    b"img{width:100%;height:100%;object-fit:contain;display:block}"
+    b"#bat{position:fixed;top:10px;right:12px;font:600 15px/1.4 system-ui,sans-serif;"
+    b"color:#fff;background:rgba(0,0,0,.55);padding:4px 10px;border-radius:14px;"
+    b"display:none}</style>"
+    b"</head><body><img src='/stream' alt='live'>"
+    b"<div id=bat></div>"
+    b"<script>"
+    b"async function u(){try{let r=await fetch('/status',{cache:'no-store'});"
+    b"let s=await r.json();let e=document.getElementById('bat');"
+    b"if(s.battery==null){e.style.display='none';return;}"
+    b"let ch=s.charging?' \\u26a1':'';"
+    b"e.textContent='\\uD83D\\uDD0B '+s.battery+'%'+ch;e.style.display='block';"
+    b"}catch(x){}}u();setInterval(u,10000);"
+    b"</script></body></html>"
 )
 
 
@@ -125,6 +149,23 @@ def _make_http_handler(hub):
                 self.send_header("Content-Length", str(len(_INDEX_HTML)))
                 self.end_headers()
                 self.wfile.write(_INDEX_HTML)
+                return
+            if path == "/status":
+                with hub.cond:
+                    bat, st, ts = hub.battery, hub.bat_status, hub.battery_ts
+                body = json.dumps({
+                    "battery": bat,
+                    "status": st,
+                    # batstatus != 0 means charging/charged on this firmware
+                    "charging": (st is not None and st != 0),
+                    "age_sec": round(time.time() - ts, 1) if ts else None,
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if path == "/snapshot":
                 _seq, frame = hub.wait_next(0, timeout=5.0)
@@ -664,6 +705,11 @@ class Bridge:
                 self._emit(self.reorder.push(p["seq"], 'v', data))
             elif t == "c":
                 self._emit(self.reorder.push(p["seq"], 'c', None))
+            elif t == "bat":
+                # battery notify (cmd 715) tapped from the app's decrypted
+                # control channel by frida_bridge.js; surface on the live page.
+                if self.hub is not None:
+                    self.hub.set_battery(p.get("value"), p.get("status"))
         elif message.get("type") == "error":
             print("[script error]", message.get("stack") or message.get("description"))
 
