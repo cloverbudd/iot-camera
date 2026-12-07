@@ -1,0 +1,42 @@
+# HK365/SHIX camera -> Home Assistant
+#
+# IMPORTANT: this points at the Rock 5A bridge (192.168.4.29:8088), NOT the
+# camera itself. The camera exposes no RTSP/ONVIF/HTTP, and opening a direct
+# P2P session would collide with the recorder ("Device occupied"). The Rock
+# already holds the one session and fans out a plain MJPEG feed + /status JSON,
+# which is exactly what Home Assistant consumes here.
+#
+# Use as a package (recommended):
+#   homeassistant:
+#     packages: !include_dir_named packages
+#   ...then drop this file in <config>/packages/hk365.yaml
+#
+# ---------------------------------------------------------------------------
+# CAMERA (live view): the MJPEG IP Camera integration is UI-only as of HA
+# 2024.x+ (YAML camera setup for it was removed and errors on setup). Add it in:
+#   Settings -> Devices & Services -> + Add Integration -> "MJPEG IP Camera"
+#     Stream URL (MJPEG):  http://192.168.4.29:8088/stream
+#     Still Image URL:     http://192.168.4.29:8088/snapshot
+#     (leave auth blank)
+# This path is a pure proxy (no ffmpeg / HLS transcode), so it's the lightest.
+# Alternative if you want it in YAML: a `camera: - platform: ffmpeg` entry with
+#   input: http://192.168.4.29:8088/stream  (works, but live view transcodes).
+# ---------------------------------------------------------------------------
+
+# BATTERY + CHARGING: single poll of /status feeds both.
+rest:
+  - resource: http://192.168.4.29:8088/status
+    scan_interval: 30
+    sensor:
+      - name: HK365 Camera Battery
+        unique_id: hk365_camera_battery
+        # /status reports null when the camera hasn't pushed notify_bat yet;
+        # a battery sensor rejects a non-numeric state, so fall back to unknown.
+        value_template: "{{ value_json.battery if value_json.battery is not none else 'unknown' }}"
+        unit_of_measurement: "%"
+        device_class: battery
+    binary_sensor:
+      - name: HK365 Camera Charging
+        unique_id: hk365_camera_charging
+        value_template: "{{ 'on' if value_json.charging else 'off' }}"
+        device_class: battery_charging
