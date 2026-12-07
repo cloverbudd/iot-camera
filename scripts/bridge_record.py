@@ -133,6 +133,17 @@ _INDEX_HTML = (
     b"</script></body></html>"
 )
 
+# Stream-only viewer: no /status fetch, no battery badge — safe to expose to a
+# guest (e.g. behind Cloudflare Access / basic auth) without leaking telemetry.
+_VIEW_HTML = (
+    b"<!doctype html><html><head><meta charset=utf-8>"
+    b"<meta name=viewport content='width=device-width,initial-scale=1'>"
+    b"<title>Live camera</title>"
+    b"<style>html,body{margin:0;background:#000;height:100%}"
+    b"img{width:100%;height:100%;object-fit:contain;display:block}</style>"
+    b"</head><body><img src='/stream' alt='live'></body></html>"
+)
+
 
 def _make_http_handler(hub):
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -149,6 +160,13 @@ def _make_http_handler(hub):
                 self.send_header("Content-Length", str(len(_INDEX_HTML)))
                 self.end_headers()
                 self.wfile.write(_INDEX_HTML)
+                return
+            if path in ("/view", "/view.html"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(_VIEW_HTML)))
+                self.end_headers()
+                self.wfile.write(_VIEW_HTML)
                 return
             if path == "/status":
                 with hub.cond:
