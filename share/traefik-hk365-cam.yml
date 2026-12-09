@@ -1,0 +1,60 @@
+# Traefik v3 dynamic-config template — guest-shareable, view-only camera route.
+#
+# Publishes the Rock 5A recorder (http://ROCK_IP:8088) at https://cam.example.com,
+# restricted to /view (stream-only page) and /stream (MJPEG) so battery/status
+# telemetry (/status, /snapshot, the / dashboard) is NOT reachable publicly.
+# A dedicated basic-auth user (separate from any main credentials) gates access.
+#
+# Drop this in Traefik's file-provider rules directory and fill in the <...>.
+# Generate the bcrypt line with:  htpasswd -nbB camguest '<password>'
+#
+# Notes:
+#   * Do NOT add a per-router `tls: {}` block. If a tunnel (e.g. cloudflared with
+#     originServerName) presents a fixed SNI, pinning a per-router cert causes
+#     HTTP 421 "Misdirected request". Rely on the entrypoint's default/wildcard
+#     cert instead, like the rest of your services.
+#   * Continuous multipart MJPEG can buffer badly through some CDN proxies. If
+#     /view shows a frozen frame, switch the page to snapshot-polling (/snapshot)
+#     and add Path(`/snapshot`) to the router rule.
+http:
+  routers:
+    hk365-cam-rtr:
+      entryPoints:
+        - websecure
+      rule: "Host(`cam.example.com`) && (Path(`/view`) || Path(`/stream`))"
+      middlewares:
+        - chain-cam-basic-auth
+      service: hk365-cam-svc
+    hk365-cam-root-rtr:
+      entryPoints:
+        - websecure
+      rule: "Host(`cam.example.com`) && Path(`/`)"
+      middlewares:
+        - chain-cam-basic-auth
+        - hk365-cam-redirect
+      service: hk365-cam-svc
+  services:
+    hk365-cam-svc:
+      loadBalancer:
+        servers:
+          - url: "http://ROCK_IP:8088"
+  middlewares:
+    chain-cam-basic-auth:
+      chain:
+        middlewares:
+          # Reuse whatever protective middlewares your stack already defines
+          # (CrowdSec, rate-limit, secure-headers); drop any you don't have.
+          - crowdsec
+          - middlewares-rate-limit
+          - middlewares-secure-headers
+          - middlewares-cam-basic-auth
+    middlewares-cam-basic-auth:
+      basicAuth:
+        users:
+          - "camguest:<BCRYPT_HASH>"   # htpasswd -nbB camguest '<password>'
+        realm: "Camera"
+    hk365-cam-redirect:
+      redirectRegex:
+        regex: ".*"
+        replacement: "https://cam.example.com/view"
+        permanent: false
