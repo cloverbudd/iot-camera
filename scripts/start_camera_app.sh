@@ -1,31 +1,36 @@
 #!/bin/sh
 # Start the HK365 camera app and drive it all the way to live view.
 #
-# Runs on the Rock 5A against the redroid container over networked adb. Mirrors
-# the recorder's own drive_live_view() state machine (scripts/bridge_record.py):
-# it does NOT blind-tap on a timer — it polls the focused activity and takes the
-# one correct action, because the screens come up on their own timeline and an
-# early tap navigates the app back out to the launcher (then no video).
+# The app only survives under keepalive_daemon.py's frida shim — a plain launch
+# (e.g. `monkey`) hits the app's ~2s anti-instrumentation self-exit and dies.
+# So "start" means starting the hk365-keepalive systemd service, which
+# frida-spawns the app with the shim; we then drive whatever screen it lands on
+# forward to live view.
 #
-# Does not touch the app if it's already running; just drives whatever screen
-# it's on forward to live view. To force a clean relaunch, run
-# stop_camera_app.sh first (or use restart_camera_app.sh, which does both).
+# Mirrors the recorder's own drive_live_view() state machine (scripts/
+# bridge_record.py): it does NOT blind-tap on a timer — it polls the focused
+# activity and takes the one correct action, because the screens come up on
+# their own timeline and an early tap navigates the app back out to the
+# launcher (then no video).
 #
-# NOTE: deliberately not `set -e`. adb's `monkey` can exit non-zero even when it
-# does the right thing, and the drive loop is self-correcting, so we check the
-# final state and exit 0/1 explicitly.
+# Idempotent: if the service is already running, `systemctl start` is a no-op
+# and it just drives the existing app to live view.
+#
+# Needs root for systemctl: uses sudo when not already root (prompts for a
+# password if run interactively as a non-root user).
 #
 # Usage:
 #   ./start_camera_app.sh
 #   ADB_SERIAL=192.168.4.200:5555 ./start_camera_app.sh
-#   ./start_camera_app.sh --no-drive      # just launch, no taps
+#   ./start_camera_app.sh --no-drive      # start the service, don't drive taps
 set -u
 
 ADB="${ADB:-/usr/bin/adb}"
 ADB_SERIAL="${ADB_SERIAL:-192.168.4.200:5555}"
+SERVICE="${KEEPALIVE_SERVICE:-hk365-keepalive}"
 ENTER_XY="${ENTER_XY:-360 1064}"   # "Enter App" permission gate
 PLAY_XY="${PLAY_XY:-360 668}"      # play button on the device list
-TIMEOUT="${TIMEOUT:-30}"           # seconds to reach live view
+TIMEOUT="${TIMEOUT:-40}"           # seconds to reach live view (service spawn adds a few)
 DRIVE=1
 [ "${1:-}" = "--no-drive" ] && DRIVE=0
 
@@ -34,18 +39,21 @@ PERM_ACT="PermissionCheckActivity"   # permission gate (fresh launch)
 LIST_ACT="NUIMainActivity"           # device list (tap play here)
 LIVE_ACT="CameraLiveActivity"        # live view (video flowing) — the goal
 
+SUDO=""
+[ "$(id -u)" -ne 0 ] && SUDO="sudo"
+
 adb_sh() { "$ADB" -s "$ADB_SERIAL" shell "$@"; }
 focus()  { adb_sh dumpsys window 2>/dev/null | grep mCurrentFocus || true; }
 tap()    { adb_sh input tap "$1" "$2"; }
 
+echo "==> Starting $SERVICE (keepalive frida-spawns the app)"
+$SUDO systemctl start "$SERVICE"
+
 echo "==> Connecting adb ($ADB_SERIAL)"
 "$ADB" connect "$ADB_SERIAL" >/dev/null 2>&1 || true
 
-echo "==> Launching $PKG"
-adb_sh monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
-
 if [ "$DRIVE" -eq 0 ]; then
-    echo "==> Launched (no-drive); skipping taps."
+    echo "==> Service started (no-drive); skipping taps."
     exit 0
 fi
 
