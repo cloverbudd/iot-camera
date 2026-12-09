@@ -5,21 +5,33 @@ Control the HK365 app in the redroid container from the Rock (over networked
 adb). Recovery for a wedged app (black/frozen stream, stuck dialog) without
 rebooting redroid.
 
-- **`stop_camera_app.sh`** — force-stop the app. Only the app; not the recorder.
-- **`start_camera_app.sh`** — launch and drive to live view. Mirrors the
-  recorder's own `drive_live_view()` state machine (polls the focused activity,
-  taps "Enter App" / play only when that screen is actually up — no blind timed
-  taps). `--no-drive` just launches.
+These operate the **`hk365-keepalive` service**, not just the app process. The
+app is spawned and held alive by `keepalive_daemon.py` under that service
+(`Restart=always`): it frida-spawns the app and loads the shim that defeats the
+app's ~2s anti-instrumentation self-exit, and respawns a fresh app ~10s after
+the app dies. So force-stopping the app alone does nothing lasting — keepalive
+brings it right back — and a plain `monkey` launch dies to the self-exit. Real
+control means starting/stopping that service. **These need root for
+`systemctl`** (the scripts use `sudo` when not already root).
+
+- **`stop_camera_app.sh`** — stop `hk365-keepalive`, then force-stop the app
+  (stopping the service detaches frida but leaves the running app up). Keeps the
+  app down. Recording pauses while down.
+- **`start_camera_app.sh`** — start `hk365-keepalive` (which frida-spawns the
+  app), then drive to live view. Mirrors the recorder's own `drive_live_view()`
+  state machine (polls the focused activity, taps "Enter App" / play only when
+  that screen is actually up — no blind timed taps). `--no-drive` just starts
+  the service. Idempotent if already running.
 - **`restart_camera_app.sh`** — thin wrapper: stop, then start.
 
 The recorder (`--attach`) re-attaches on its own after the app restarts, so you
 need not stop `hk365-recorder` first.
 ```sh
-./stop_camera_app.sh
-./start_camera_app.sh                         # launch + drive to live view
-./restart_camera_app.sh                       # stop + start
-ADB_SERIAL=192.168.4.200:5555 ./restart_camera_app.sh
-./start_camera_app.sh --no-drive              # just launch, no taps
+sudo ./stop_camera_app.sh                     # or run as deddy; sudo prompts
+sudo ./start_camera_app.sh                    # start service + drive to live view
+sudo ./restart_camera_app.sh                  # stop + start
+ADB_SERIAL=192.168.4.200:5555 sudo ./restart_camera_app.sh
+sudo ./start_camera_app.sh --no-drive         # just start the service, no taps
 ```
 
 ## `cloud_query.py`
