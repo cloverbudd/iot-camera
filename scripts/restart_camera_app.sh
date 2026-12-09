@@ -20,7 +20,12 @@
 #   ./restart_camera_app.sh                 # defaults below
 #   ADB_SERIAL=192.168.4.200:5555 ./restart_camera_app.sh
 #   ./restart_camera_app.sh --no-drive      # just force-stop + launch, no taps
-set -eu
+#
+# NOTE: deliberately not `set -e`. adb's `monkey`/`force-stop` can exit
+# non-zero even when they do the right thing, and the drive loop is
+# self-correcting (it re-foregrounds the app if a tap misfired), so an early
+# abort would be wrong. We check the final state and exit 0/1 explicitly.
+set -u
 
 ADB="${ADB:-/usr/bin/adb}"
 ADB_SERIAL="${ADB_SERIAL:-192.168.4.200:5555}"
