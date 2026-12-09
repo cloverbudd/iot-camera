@@ -1,17 +1,25 @@
 # scripts/
 
-## `restart_camera_app.sh`
-Close and relaunch the HK365 app, driving it to live view — recovery for a
-wedged app (black/frozen stream, stuck dialog) without rebooting redroid. Runs
-on the Rock against the container over networked adb. Mirrors the recorder's
-own `drive_live_view()` state machine (polls the focused activity, taps "Enter
-App" / play when that screen is actually up — no blind timed taps). The
-recorder (`--attach`) re-attaches on its own after the app restarts, so you
+## `stop_camera_app.sh` / `start_camera_app.sh` / `restart_camera_app.sh`
+Control the HK365 app in the redroid container from the Rock (over networked
+adb). Recovery for a wedged app (black/frozen stream, stuck dialog) without
+rebooting redroid.
+
+- **`stop_camera_app.sh`** — force-stop the app. Only the app; not the recorder.
+- **`start_camera_app.sh`** — launch and drive to live view. Mirrors the
+  recorder's own `drive_live_view()` state machine (polls the focused activity,
+  taps "Enter App" / play only when that screen is actually up — no blind timed
+  taps). `--no-drive` just launches.
+- **`restart_camera_app.sh`** — thin wrapper: stop, then start.
+
+The recorder (`--attach`) re-attaches on its own after the app restarts, so you
 need not stop `hk365-recorder` first.
 ```sh
-./restart_camera_app.sh                      # force-stop, launch, drive to live
+./stop_camera_app.sh
+./start_camera_app.sh                         # launch + drive to live view
+./restart_camera_app.sh                       # stop + start
 ADB_SERIAL=192.168.4.200:5555 ./restart_camera_app.sh
-./restart_camera_app.sh --no-drive           # just force-stop + launch
+./start_camera_app.sh --no-drive              # just launch, no taps
 ```
 
 ## `cloud_query.py`
